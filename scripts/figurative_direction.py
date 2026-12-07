@@ -132,9 +132,15 @@ def _collect(
             continue
         h = runner.residual_at(prompt, start + lo, start + hi)
         if h is not None:
-            acts.append(h.numpy().astype(np.float16))
+            # float32: Gemma's residual stream has values beyond the float16 range (65,504), which became inf / NaN
+            acts.append(h.numpy().astype(np.float32))
             keep.append(n)
-    return np.stack(acts), np.array(keep)
+    out = np.stack(acts)
+    if not np.isfinite(out).all():
+        raise click.ClickException(
+            f"non-finite activations in {context} context: check the model's dtype"
+        )
+    return out, np.array(keep)
 
 
 def _poc_rows(
