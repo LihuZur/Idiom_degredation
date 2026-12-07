@@ -203,6 +203,27 @@ class DecoderRunner(Model):
             out = self._model(**enc, output_hidden_states=True)
         return torch.stack([h[0, idx[-1]] for h in out.hidden_states]).float().cpu()
 
+    def residuals_span_and_last(
+        self, text: str, lo: int, hi: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """One forward pass over `text` (fed as is): the residual stream of every layer [layers + 1, hidden] at the
+        last token overlapping characters [lo, hi), and at the last token of `text` (where the answer is generated
+        from). None if no token overlaps the span or the tokenizer has no offsets."""
+        try:
+            enc = self._tokenizer(text, return_tensors="pt", return_offsets_mapping=True)
+        except NotImplementedError:
+            return None
+        offsets = [tuple(o) for o in enc.pop("offset_mapping")[0].tolist()]
+        idx = span_token_indices(offsets, lo, hi)
+        if not idx:
+            return None
+        enc = {k: v.to(self.device) for k, v in enc.items()}
+        with torch.no_grad():
+            out = self._model(**enc, output_hidden_states=True)
+        span = torch.stack([h[0, idx[-1]] for h in out.hidden_states]).float().cpu()
+        last = torch.stack([h[0, -1] for h in out.hidden_states]).float().cpu()
+        return span, last
+
     def hidden_states(
         self, fi: FormattedInput, text: str, span: tuple[int, int] | None
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
