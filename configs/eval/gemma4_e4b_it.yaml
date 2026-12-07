@@ -1,0 +1,10 @@
+# Configuration for gemma-4-e4b-it (google/gemma-4-E4B-it); added 2026-12-07 (plan v3 D3)
+model: gemma-4-e4b-it
+seed: 0
+precision: bf16
+decoding:
+  temperature: 0.0
+  max_new_tokens: 32
+  do_sample: false
+batch:
+  size: 8

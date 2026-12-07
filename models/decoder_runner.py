@@ -1,7 +1,7 @@
 """Decoder LLM model runner implementation (STAGE3_PLAN §3.1)."""
 
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -19,6 +19,10 @@ def span_token_indices(offsets: list[tuple[int, int]], lo: int, hi: int) -> list
 
 class DecoderRunner(Model):
     """Low-level transformers runner for instruction-tuned decoder models."""
+
+    # Extra arguments for the tokenizer's chat template, e.g. {"enable_thinking": False} for models that otherwise write
+    # a reasoning block before the answer (Qwen3.5, Gemma 4; plan v3 D3, 2026-12-07). Templates ignore unknown keys.
+    CHAT_TEMPLATE_KWARGS: ClassVar[dict[str, Any]] = {}
 
     id: str
     device: torch.device
@@ -105,6 +109,7 @@ class DecoderRunner(Model):
                     [{"role": "system", "content": "x"}, {"role": "user", "content": "y"}],
                     tokenize=False,
                     add_generation_prompt=True,
+                    **self.CHAT_TEMPLATE_KWARGS,
                 )
             except Exception:
                 self._system_role_supported = False
@@ -134,6 +139,7 @@ class DecoderRunner(Model):
             chat_messages,
             tokenize=False,
             add_generation_prompt=True,
+            **self.CHAT_TEMPLATE_KWARGS,
         )
         if not isinstance(prompt, str):
             raise TypeError("Expected apply_chat_template to return a string")

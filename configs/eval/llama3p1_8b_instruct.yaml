@@ -1,0 +1,10 @@
+# Configuration for llama-3.1-8b-instruct (meta-llama/Llama-3.1-8B-Instruct); added 2026-12-07 (plan v3 D3)
+model: llama-3.1-8b-instruct
+seed: 0
+precision: bf16
+decoding:
+  temperature: 0.0
+  max_new_tokens: 32
+  do_sample: false
+batch:
+  size: 8
