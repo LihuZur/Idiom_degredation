@@ -16,6 +16,7 @@ from pathlib import Path
 import click
 
 from augmentation.cache import ResponseCache
+from augmentation.heldout_idioms import drop_heldout
 from augmentation.idiom_generation import (
     Idiom,
     Item,
@@ -73,6 +74,9 @@ def load_bank(cache_dir: Path) -> tuple[list[Idiom], IdiomIndex, IdiomRetriever]
         domains_csv=[_INV / "idiom_domains.csv", _INV / "idiom_domains_magpie.csv"],
         extra_csvs=[DEFAULT_MAGPIE_EXT_PATH],
     )
+    # The IdioLink train idioms build the figurative direction and are never offered (plan v3 D2, 2026-12-07); the
+    # matcher index keeps them, so an input that already contains one is still recognised.
+    idioms = drop_heldout(idioms)
     return idioms, IdiomIndex(inv_rows, min_tokens=2, min_content=1), _retriever(idioms, cache_dir)
 
 
@@ -359,14 +363,7 @@ def main(
     candidates = _filter_candidates(items_all, used, min_words, _subject_set(subjects))
     items = _draw(items_all, candidates, ids_from, max_items, n, seed, equal_labels=equal_labels)
     n = len(items) if ids_from else n
-    idioms, inv_rows = load_inventory(
-        DEFAULT_FINAL_PATH,
-        impli_csv=_INV / "impli_gloss_seed.csv",
-        domains_csv=[_INV / "idiom_domains.csv", _INV / "idiom_domains_magpie.csv"],
-        extra_csvs=[DEFAULT_MAGPIE_EXT_PATH],
-    )
-    index = IdiomIndex(inv_rows, min_tokens=2, min_content=1)
-    retriever = _retriever(idioms, cache_dir)
+    idioms, index, retriever = load_bank(cache_dir)
     p_hash = insert_prompt_hash(dataset, template)
     target = out_dir / dataset
     model_tag = f"{provider}/{model}"

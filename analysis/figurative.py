@@ -158,3 +158,199 @@ def score_vs_pgold(chosen: pd.DataFrame) -> pd.DataFrame:
         rho = float(x.corr(y, method="spearman"))
         rows.append({"task": task, "n": len(sel), "rho_score_vs_pgold_drop": rho})
     return pd.DataFrame(rows)
+
+
+# --- Four pair groups (plan v3 D1, 2026-12-07) and controls -----------------------------------------------------------
+
+N_RANDOM = 10
+ALPHA = 0.05
+GROUP_ORDER = ("both_right", "idiom_only_wrong", "literal_only_wrong", "both_wrong")
+CONTRASTS = (
+    ("idiom_only_wrong", "both_right"),
+    ("literal_only_wrong", "both_right"),
+    ("idiom_only_wrong", "literal_only_wrong"),
+)
+
+
+def random_directions(
+    acts: np.ndarray, labels: np.ndarray, n: int, seed: int = 0
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """`n` random unit directions per layer (control), each with a reference scale from the direction sentences:
+    centre = mean projection, unit = its standard deviation (a random direction has no figurative / literal gap to
+    scale by). Signed so the figurative mean is above the literal one, as for the real direction."""
+    rng = np.random.default_rng(seed)
+    out: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    pos = labels.astype(bool)
+    for _ in range(n):
+        v = rng.standard_normal(acts.shape[1:]).astype(np.float32)
+        v /= np.linalg.norm(v, axis=1, keepdims=True)
+        proj = project(acts, v)
+        sign = np.where(proj[pos].mean(axis=0) >= proj[~pos].mean(axis=0), 1.0, -1.0).astype(
+            np.float32
+        )
+        v *= sign[:, None]
+        proj *= sign
+        out.append((v, proj.mean(axis=0), np.maximum(proj.std(axis=0), 1e-12)))
+    return out
+
+
+def perm_p_fast(
+    values: np.ndarray,
+    in_group: np.ndarray,
+    cells: np.ndarray,
+    n_perm: int,
+    rng: np.random.Generator,
+) -> float:
+    """Same test as `analysis.interp.perm_diff_p` (two-sided, labels shuffled within each cell), vectorised for many
+    small cells (e.g. model x task x idiom)."""
+    observed = values[in_group].mean() - values[~in_group].mean()
+    codes = np.unique(cells, return_inverse=True)[1]
+    base = np.argsort(codes, kind="stable")
+    n_in = int(in_group.sum())
+    total = values.sum()
+    hits = 0
+    for _ in range(n_perm):
+        order = np.lexsort((rng.random(len(values)), codes))
+        lab = np.empty_like(in_group)
+        lab[base] = in_group[order]
+        s_in = values[lab].sum()
+        diff = s_in / n_in - (total - s_in) / (len(values) - n_in)
+        hits += abs(diff) >= abs(observed) - 1e-12
+    return hits / n_perm
+
+
+def _cell_key(d: pd.DataFrame, cols: list[str]) -> np.ndarray:
+    key = d[cols[0]].astype(str)
+    for c in cols[1:]:
+        key = key + "|" + d[c].astype(str)
+    return np.asarray(key)
+
+
+def _units(d: pd.DataFrame, *, overall: bool) -> list[tuple[str, str, pd.DataFrame]]:
+    """(task, model, rows): each task x model, each task pooled over models, and (if asked) everything."""
+    units: list[tuple[str, str, pd.DataFrame]] = []
+    for task in sorted({str(t) for t in d["task"]}):
+        dt = cast(pd.DataFrame, d[d["task"].astype(str) == task])
+        for model in sorted({str(m) for m in dt["model"]}):
+            units.append((task, model, cast(pd.DataFrame, dt[dt["model"].astype(str) == model])))
+        units.append((task, "all", dt))
+    if overall and d["task"].nunique() > 1:
+        units.append(("all", "all", d))
+    return units
+
+
+def four_groups(chosen: pd.DataFrame, score: str = "score_idi") -> pd.DataFrame:
+    """Per task and model (and pooled per task): number of pairs and mean score in each of the four pair groups."""
+    rows: list[dict[str, Any]] = []
+    for task, model, g in _units(chosen, overall=False):
+        row: dict[str, Any] = {"task": task, "model": model}
+        for grp in GROUP_ORDER:
+            vals = np.asarray(g.loc[g["group"] == grp, score], dtype=float)
+            row[f"n_{grp}"] = len(vals)
+            row[f"mean_{grp}"] = float(vals.mean()) if len(vals) else float("nan")
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def _contrast(
+    d: pd.DataFrame,
+    a: str,
+    b: str,
+    score: str,
+    cells: list[str],
+    n_perm: int,
+    rng: np.random.Generator,
+) -> tuple[int, int, float, float, float]:
+    sel = cast(pd.DataFrame, d[d["group"].isin([a, b])])
+    in_a = np.asarray(sel["group"] == a, dtype=bool)
+    nan = float("nan")
+    if in_a.sum() == 0 or (~in_a).sum() == 0:
+        return int(in_a.sum()), int((~in_a).sum()), nan, nan, nan
+    vals = np.asarray(sel[score], dtype=float)
+    diff = float(vals[in_a].mean() - vals[~in_a].mean())
+    sd = float(vals.std())
+    p = perm_p_fast(vals, in_a, _cell_key(sel, cells), n_perm, rng)
+    return int(in_a.sum()), int((~in_a).sum()), diff, diff / sd if sd > 0 else nan, p
+
+
+def _freq_residual(d: pd.DataFrame, score: str) -> pd.DataFrame:
+    """Rows with a log frequency, score replaced by its residual on log frequency within model x
+    task."""
+    f = d.assign(log_freq=pd.to_numeric(d["log_freq"], errors="coerce")).dropna(subset=["log_freq"])
+    out = f.assign(_resid=np.nan)
+    for key in np.unique(_cell_key(f, ["model", "task"])):
+        mask = _cell_key(f, ["model", "task"]) == key
+        x = np.asarray(f.loc[mask, "log_freq"], dtype=float)
+        y = np.asarray(f.loc[mask, score], dtype=float)
+        fit = np.polyfit(x, y, 1) if np.ptp(x) > 0 else np.array([0.0, y.mean()])
+        out.loc[mask, "_resid"] = y - np.polyval(fit, x)
+    return out
+
+
+def group_contrasts(
+    chosen: pd.DataFrame, score: str = "score_idi", n_perm: int = 5000, seed: int = 0
+) -> pd.DataFrame:
+    """Score difference between pair groups (`CONTRASTS`), per (task, model) and pooled per task and over all tasks.
+    p: permutation, labels shuffled within model x task. Pooled rows also give p_within_idiom (labels shuffled within
+    model x task x idiom, so an idiom is only compared with itself; idiom-identity control after Sun et al. 2026) and
+    p_freq (score residualised on log frequency within model x task, pairs with a frequency). Hypothesis (D1): idiom-only
+    errors read less figuratively than pairs right in both; literal-only errors should not."""
+    rng = np.random.default_rng(seed)
+    rows: list[dict[str, Any]] = []
+    for a, b in CONTRASTS:
+        for task, model, g in _units(chosen, overall=True):
+            n_a, n_b, diff, diff_sd, p = _contrast(g, a, b, score, ["model", "task"], n_perm, rng)
+            row: dict[str, Any] = {
+                "contrast": f"{a} - {b}",
+                "task": task,
+                "model": model,
+                "n_a": n_a,
+                "n_b": n_b,
+                "diff": diff,
+                "diff_sd": diff_sd,
+                "p": p,
+            }
+            if model == "all":
+                row["p_within_idiom"] = _contrast(
+                    g, a, b, score, ["model", "task", "idiom"], n_perm, rng
+                )[4]
+                if "log_freq" in g.columns:
+                    f = _freq_residual(g, score)
+                    row["n_freq"] = int(np.asarray(f["group"].isin([a, b])).sum())
+                    row["p_freq"] = _contrast(f, a, b, "_resid", ["model", "task"], n_perm, rng)[4]
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def random_control(chosen: pd.DataFrame, n_perm: int = 2000, seed: int = 0) -> pd.DataFrame:
+    """Idiom-only errors vs both right, per task (pooled over models), along the real direction and along each random
+    direction, in standard-deviation units. The real effect should be larger than the random ones."""
+    rng = np.random.default_rng(seed)
+    rand_cols = sorted(c for c in chosen.columns if c.startswith("score_rand"))
+    rows: list[dict[str, Any]] = []
+    for task, _, g in [u for u in _units(chosen, overall=True) if u[1] == "all"]:
+        _, _, _, real_sd, real_p = _contrast(
+            g, "idiom_only_wrong", "both_right", "score_idi", ["model", "task"], n_perm, rng
+        )
+        rand = [
+            _contrast(g, "idiom_only_wrong", "both_right", c, ["model", "task"], n_perm, rng)
+            for c in rand_cols
+        ]
+        rows.append(
+            {
+                "task": task,
+                "real_diff_sd": real_sd,
+                "real_p": real_p,
+                "random_n": len(rand),
+                "random_mean_abs_diff_sd": float(np.mean([abs(r[3]) for r in rand]))
+                if rand
+                else float("nan"),
+                "random_max_abs_diff_sd": float(np.max([abs(r[3]) for r in rand]))
+                if rand
+                else float("nan"),
+                "random_share_p_below_alpha": float(np.mean([r[4] < ALPHA for r in rand]))
+                if rand
+                else float("nan"),
+            }
+        )
+    return pd.DataFrame(rows)

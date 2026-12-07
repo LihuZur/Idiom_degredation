@@ -1,4 +1,10 @@
-"""Figurative vs literal training sentences from MAGPIE for the interpretability test A (plan v3 O42, 2026-11-20).
+"""Figurative vs literal training sentences for the figurative direction: IdioLink (main, plan v3 D2, 2026-12-07) and
+MAGPIE (interpretability test A, plan v3 O42, 2026-11-20; superseded by IdioLink at the advisors' request).
+
+IdioLink (Hashiloni et al., EMNLP 2026), train split only (author 2026-12-07), selected as IdioSteer App. C: the
+idiomatic and literal sentences of `data/train/{indexes,queries}.json` (1,760 = 660 + 1,100) in which the idiom's
+canonical form is present (case-insensitive, no inflected forms), giving IdioSteer's 1,683 sentences (629 figurative,
+1,054 literal). Not balanced, as in IdioSteer §4.1. The span is the first occurrence of the canonical form.
 
 MAGPIE (Haagsma et al., LREC 2020, §4-5): potentially idiomatic expressions in BNC / PMB sentences, each labelled by
 crowdworkers as idiomatic ("i"), literal ("l"), other or unclear, with the majority label and a confidence score.
@@ -59,6 +65,32 @@ def select_magpie(
             rng.shuffle(pool)
             out += [{**d, "label": y} for d in pool[:cap]]
     return out
+
+
+IDIOLINK_USAGE = {"idiomatic": 1, "literal": 0}
+
+
+def select_idiolink(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """IdioLink train sentences with label (1 figurative / 0 literal) and the idiom's character span."""
+    out: list[dict[str, Any]] = []
+    for r in records:
+        label = IDIOLINK_USAGE.get(str(r.get("usage")))
+        if label is None:
+            continue
+        text, idiom = str(r["sentence"]), str(r["idiom"])
+        lo = text.lower().find(idiom.lower())
+        if lo < 0:
+            continue
+        out.append(
+            {
+                "id": f"idiolink-{r['id']}",
+                "idiom": idiom,
+                "text": text,
+                "span": [lo, lo + len(idiom)],
+                "label": label,
+            }
+        )
+    return sorted(out, key=lambda d: d["id"])
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
