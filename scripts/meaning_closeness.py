@@ -125,7 +125,7 @@ def run(config: Path, dataset: str, results_dir: Path, out_dir: Path, limit: int
     click.echo(f"{cfg.model}: wrote {path} ({len(out)} rows; {skipped} pairs skipped)")
 
 
-def loo_max_p(d: pd.DataFrame, a: str, b: str, score: str, n_perm: int = 1000) -> float:
+def loo_max_p(d: pd.DataFrame, a: str, b: str, score: str, n_perm: int = 300) -> float:
     """Largest permutation p over leaving out each pair of group `a` in turn (one pair must not decide the result)."""
     rng = np.random.default_rng(0)
     worst = 0.0
