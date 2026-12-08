@@ -170,6 +170,11 @@ def summary(out_dir: Path, layers_from: Path | None) -> None:
         [pd.read_csv(f) for f in sorted(out_dir.glob("*_closeness.csv"))], ignore_index=True
     )
     prim = _layer_pick(d, layers_from)
+    # Closeness levels differ a lot between models (about 0.6 to 0.998), so contrasts use the value standardised
+    # within each model (z); per-model p is unchanged by this, pooled differences are in SD units of each model.
+    for score in ("meaning_close", "answer_close"):
+        grp = prim.groupby("model")[score]
+        prim[f"{score}_z"] = (prim[score] - grp.transform("mean")) / grp.transform("std")
     fmt = {"display.width": 220, "display.max_rows": 400, "display.float_format": "{:.3f}".format}
     with pd.option_context(*[x for kv in fmt.items() for x in kv]):
         click.echo("Primary layer per model (fixed in advance):")
@@ -179,7 +184,7 @@ def summary(out_dir: Path, layers_from: Path | None) -> None:
         for score in ("meaning_close", "answer_close"):
             click.echo(f"\n=== {score}: pairs and mean per group (model = all: POOLED over models)")
             click.echo(four_groups(prim, score=score).to_string(index=False))
-            c = group_contrasts(prim, score=score)
+            c = group_contrasts(prim, score=f"{score}_z")
             if score == "answer_close":  # only the error-group contrast is informative here
                 c = c[c["contrast"] == "idiom_only_wrong - literal_only_wrong"]
             c = c.copy()
@@ -189,9 +194,11 @@ def summary(out_dir: Path, layers_from: Path | None) -> None:
             ):
                 grp_a, grp_b = contrast.split(" - ")
                 sub = prim if model == "all" else cast(pd.DataFrame, prim[prim["model"] == model])
-                loo.append(loo_max_p(sub, grp_a, grp_b, score))
+                loo.append(loo_max_p(sub, grp_a, grp_b, f"{score}_z"))
             c["loo_max_p"] = loo
-            click.echo(f"\n=== {score}: contrasts (p per model; model = all: POOLED)")
+            click.echo(
+                f"\n=== {score}: contrasts on the within-model z score (diff in SD; model = all: POOLED)"
+            )
             click.echo(c.to_string(index=False))
         click.echo(
             "\nAll layers, idiom-caused vs both right, meaning_close (EXPLORATORY, many tests):"
