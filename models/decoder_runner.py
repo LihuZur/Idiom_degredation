@@ -224,6 +224,112 @@ class DecoderRunner(Model):
         last = torch.stack([h[0, -1] for h in out.hidden_states]).float().cpu()
         return span, last
 
+    def decoder_layers(self) -> Any:
+        """The model's list of decoder blocks (nested differently in multimodal checkpoints such as Gemma 3/4)."""
+        n = int(getattr(self._model.config, "num_hidden_layers", 0) or 0)
+        if not n:
+            n = int(
+                getattr(getattr(self._model.config, "text_config", None), "num_hidden_layers", 0)
+                or 0
+            )
+        cands = [
+            (name, mod)
+            for name, mod in self._model.named_modules()
+            if name.endswith("layers")
+            and isinstance(mod, torch.nn.ModuleList)
+            and (not n or len(mod) == n)
+        ]
+        best = min(cands, key=lambda c: len(c[0])) if cands else None
+        if best is None:
+            raise RuntimeError(f"{self.id}: decoder layers not found")
+        return best[1]
+
+    def _steer_hook(self, layer: int, position: int, delta: torch.Tensor) -> Any:
+        """Forward hook adding `delta` to the residual stream output of block `layer` at token `position` (IdioSteer
+        §4.3: one position, one layer; the output of decoder block `layer`, i.e. hidden_states[layer + 1])."""
+
+        def hook(_mod: Any, _inp: Any, out: Any) -> Any:
+            h = out[0] if isinstance(out, tuple) else out
+            if h.shape[1] > position:
+                h[:, position, :] += delta.to(h.dtype).to(h.device)
+            return out
+
+        return self.decoder_layers()[layer].register_forward_hook(hook)
+
+    def _span_position(self, text: str, lo: int, hi: int) -> tuple[list[int], int] | None:
+        enc = self._tokenizer(text, return_offsets_mapping=True)
+        idx = span_token_indices([tuple(o) for o in enc["offset_mapping"]], lo, hi)
+        return (list(enc["input_ids"]), idx[-1]) if idx else None
+
+    def residual_at_steered(
+        self, text: str, lo: int, hi: int, layer: int, delta: torch.Tensor | None
+    ) -> torch.Tensor | None:
+        """Residual stream of every layer at the last token of span [lo, hi) of `text`, with `delta` added at that
+        token after decoder block `layer` (None = no push). Used to calibrate the push strength."""
+        got = self._span_position(text, lo, hi)
+        if got is None:
+            return None
+        ids, pos = got
+        handle = self._steer_hook(layer, pos, delta) if delta is not None else None
+        try:
+            with torch.no_grad():
+                out = self._model(
+                    input_ids=torch.tensor([ids], device=self.device), output_hidden_states=True
+                )
+        finally:
+            if handle is not None:
+                handle.remove()
+        return torch.stack([h[0, pos] for h in out.hidden_states]).float().cpu()
+
+    def score_options_steered(
+        self,
+        fi: FormattedInput,
+        options: list[str],
+        span_in_text: tuple[str, int, int],
+        layer: int,
+        delta: torch.Tensor | None,
+    ) -> list[float] | None:
+        """Sum of log-probabilities of each option as the continuation of the item's prompt (as `score_options`),
+        with `delta` added after decoder block `layer` at the last token of a character span. `span_in_text` =
+        (text that appears verbatim in the prompt, lo, hi). Options are right-padded, so the pushed position is the
+        same token in every row. None if the span cannot be located."""
+        text, lo, hi = span_in_text
+        prompt = self._build_prompt(fi)
+        start = prompt.find(text)
+        if start < 0:
+            return None
+        got = self._span_position(prompt, start + lo, start + hi)
+        if got is None:
+            return None
+        p_ids, pos = got
+        rows: list[tuple[list[int], int]] = []
+        for o in options:
+            f_ids = list(self._tokenizer(prompt + o)["input_ids"])
+            if f_ids[: len(p_ids)] != p_ids:
+                return None  # prompt tokens changed when the option was appended
+            rows.append((f_ids, len(f_ids) - len(p_ids)))
+        width = max(len(r[0]) for r in rows)
+        pad = int(self._tokenizer.pad_token_id)
+        ids = torch.tensor([r[0] + [pad] * (width - len(r[0])) for r in rows], device=self.device)
+        mask = torch.tensor(
+            [[1] * len(r[0]) + [0] * (width - len(r[0])) for r in rows], device=self.device
+        )
+        handle = self._steer_hook(layer, pos, delta) if delta is not None else None
+        try:
+            with torch.no_grad():
+                logp = torch.log_softmax(
+                    self._model(input_ids=ids, attention_mask=mask).logits.float(), dim=-1
+                )
+        finally:
+            if handle is not None:
+                handle.remove()
+        out: list[float] = []
+        for j, (f_ids, k) in enumerate(rows):
+            n = len(f_ids)
+            target = ids[j, n - k : n]
+            out.append(float(logp[j, n - k - 1 : n - 1].gather(1, target.unsqueeze(1)).sum()))
+        return out
+
     def hidden_states(
         self, fi: FormattedInput, text: str, span: tuple[int, int] | None
     ) -> tuple[torch.Tensor, torch.Tensor | None]:

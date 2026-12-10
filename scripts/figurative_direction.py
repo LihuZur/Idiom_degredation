@@ -109,7 +109,7 @@ def prepare_idiolink(train_dir: Path, out: Path) -> None:
     )
 
 
-def _template_prompt(runner: DecoderRunner, text: str) -> tuple[str, int]:
+def template_prompt(runner: DecoderRunner, text: str) -> tuple[str, int]:
     fi = FormattedInput(
         id="x", prompt="", meta={"messages": [{"role": "user", "content": INSTRUCTION + text}]}
     )
@@ -127,7 +127,7 @@ def _collect(
         if context == "bare":
             prompt, start = s["text"], 0
         else:
-            prompt, start = _template_prompt(runner, s["text"])
+            prompt, start = template_prompt(runner, s["text"])
         if start < 0:
             continue
         h = runner.residual_at(prompt, start + lo, start + hi)
