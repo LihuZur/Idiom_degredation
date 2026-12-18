@@ -82,8 +82,13 @@ def _overlap(a: str, b: str) -> float:
     return len(wa & wb) / max(1, len(wa | wb))
 
 
-def build_items(dataset: str = "mnli_full") -> list[dict[str, Any]]:
-    """One question per pair: premise, idiom as written, four definitions, index of the correct one."""
+def build_items(
+    dataset: str = "mnli_full", distractors: Path | None = None
+) -> list[dict[str, Any]]:
+    """One question per pair: premise, idiom as written, four definitions, index of the correct one. With
+    `distractors` (version 2, plan O60 stopping rule): the wrong options are one literal reading and two meanings that
+    fit the sentence (written and checked by blind reviewers, `distractors_*.jsonl`), and each item also carries the
+    twin's premise and literal phrase for the control question."""
     inv, _ = load_inventory(
         DEFAULT_FINAL_PATH,
         impli_csv=DEFAULT_FINAL_PATH.parent / "impli_gloss_seed.csv",
@@ -95,6 +100,16 @@ def build_items(dataset: str = "mnli_full") -> list[dict[str, Any]]:
     )
     pool = sorted({d for i in inv for d in i.definitions[:1] if d})
     lengths = np.array([len(d) for d in pool])
+    written: dict[str, dict[str, str]] = {}
+    if distractors is not None:
+        for f in sorted(distractors.glob("distractors_*.jsonl")):
+            for line in f.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    d = json.loads(line)
+                    written[str(d["id"])] = d
+    twins: dict[str, str] = {}
+    with (Path("datasets_out") / dataset / "span_literal.csv").open(encoding="utf-8") as f:
+        twins = {r["id"]: r["x"] for r in csv.DictReader(f)}
     items: list[dict[str, Any]] = []
     with (Path("datasets_out") / dataset / "idiomatic.csv").open(encoding="utf-8") as f:
         for r in csv.DictReader(f):
@@ -116,6 +131,15 @@ def build_items(dataset: str = "mnli_full") -> list[dict[str, Any]]:
             picks = [cands[k] for k in rng.choice(len(cands), 3, replace=False)]
             pos = int(rng.integers(4))
             opts = [*picks[:pos], correct, *picks[pos:]]
+            lit_pos = -1
+            if distractors is not None:
+                w = written.get(r["id"])
+                if w is None:
+                    continue
+                four = [correct, w["literal_option"], w["context_option_1"], w["context_option_2"]]
+                order = rng.permutation(4)
+                opts = [four[k] for k in order]
+                pos, lit_pos = int(np.where(order == 0)[0][0]), int(np.where(order == 1)[0][0])
             items.append(
                 {
                     "id": r["id"],
@@ -125,16 +149,23 @@ def build_items(dataset: str = "mnli_full") -> list[dict[str, Any]]:
                     "options": opts,
                     "correct": pos,
                     "def_overlap": _overlap(m["idiom_text"], correct),
+                    "literal_pos": lit_pos,
+                    "twin_premise": twins.get(r["id"], ""),
+                    "literal_text": m.get("literal_text", ""),
                 }
             )
     return items
 
 
-def _question(it: dict[str, Any]) -> FormattedInput:
+def _question(it: dict[str, Any], twin: bool = False) -> FormattedInput:
+    """The question on the idiomatic premise, or (control) the same options for the twin's literal phrase."""
+    premise, expr = (
+        (it["twin_premise"], it["literal_text"]) if twin else (it["premise"], it["idiom_text"])
+    )
     lines = [
-        f"Text: {it['premise']}",
+        f"Text: {premise}",
         "",
-        f'In the text above, what does the expression "{it["idiom_text"]}" mean?',
+        f'In the text above, what does the expression "{expr}" mean?',
         *[f"{L}) {o}" for L, o in zip(LETTERS, it["options"], strict=True)],
         "",
         "Answer with the letter only.",
@@ -155,11 +186,19 @@ def main() -> None:
 @click.option(
     "--limit", type=int, default=None, help="First N pairs only (a quick check; progress is kept)."
 )
-def run(config: Path, out_dir: Path, limit: int | None) -> None:
+@click.option(
+    "--distractors",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Version 2: folder with the reviewed distractors_*.jsonl (adds the twin control question); only the ids in its"
+    " valid_ids.csv (questions that passed the blind review) are asked.",
+)
+def run(config: Path, out_dir: Path, limit: int | None, distractors: Path | None) -> None:
     """Score the four answer letters for every pair (resumes an interrupted run)."""
     cfg = EvalConfig.model_validate(yaml.safe_load(config.read_text()))
     out_dir.mkdir(parents=True, exist_ok=True)
-    base = str(out_dir / f"{cfg.model.replace('/', '_')}_meaning_test")
+    suffix = "_meaning_test_v2" if distractors is not None else "_meaning_test"
+    base = str(out_dir / f"{cfg.model.replace('/', '_')}{suffix}")
     path, partial, done_file = (
         Path(f"{base}.csv"),
         Path(f"{base}.partial.csv"),
@@ -168,7 +207,10 @@ def run(config: Path, out_dir: Path, limit: int | None) -> None:
     if path.exists():
         click.echo(f"{cfg.model}: done, skipped")
         return
-    items = build_items()
+    items = build_items(distractors=distractors)
+    if distractors is not None and (distractors / "valid_ids.csv").exists():
+        valid = set(pd.read_csv(distractors / "valid_ids.csv")["id"].astype(str))
+        items = [it for it in items if it["id"] in valid]
     done = set(done_file.read_text(encoding="utf-8").split()) if done_file.exists() else set()
     if done:
         click.echo(f"  resuming: {len(done)} pairs already done")
@@ -193,8 +235,19 @@ def run(config: Path, out_dir: Path, limit: int | None) -> None:
         sc = runner.score_options([_question(it)], [list(LETTERS)])[0]
         p = np.exp(np.array(sc) - max(sc))
         p /= p.sum()
+        extra: dict[str, Any] = {}
+        if distractors is not None:
+            tc = runner.score_options([_question(it, twin=True)], [list(LETTERS)])[0]
+            pt = np.exp(np.array(tc) - max(tc))
+            pt /= pt.sum()
+            extra = {
+                "chose_literal": int(int(np.argmax(p)) == it["literal_pos"]),
+                "knows_twin": int(int(np.argmax(pt)) == it["correct"]),
+                "p_correct_twin": float(pt[it["correct"]]),
+            }
         buf.append(
             {
+                **extra,
                 "model": cfg.model,
                 "id": it["id"],
                 "idiom": it["idiom"],
@@ -226,7 +279,8 @@ def run(config: Path, out_dir: Path, limit: int | None) -> None:
     "--out-dir", type=click.Path(exists=True, path_type=Path), default=Path("results_meaning_test")
 )
 @click.option("--results-dir", type=click.Path(exists=True, path_type=Path), required=True)
-def summary(out_dir: Path, results_dir: Path) -> None:
+@click.option("--version", type=click.Choice(["1", "2"]), default="2", show_default=True)
+def summary(out_dir: Path, results_dir: Path, version: str) -> None:
     """Per model first (POOLED marked): knowledge rate; idiom- vs literal-caused errors among known vs unknown idioms;
     knowledge vs opacity; know-but-err rate."""
     meta = {}
@@ -235,7 +289,9 @@ def summary(out_dir: Path, results_dir: Path) -> None:
             m = json.loads(r["meta"])["idiom"]
             meta[r["id"]] = m.get("opacity")
     rows: list[dict[str, Any]] = []
-    for f in sorted(out_dir.glob("*_meaning_test.csv")):
+    for f in sorted(
+        out_dir.glob("*_meaning_test_v2.csv" if version == "2" else "*_meaning_test.csv")
+    ):
         mt = {
             str(r["id"]): r for r in cast(list[dict[str, Any]], pd.read_csv(f).to_dict("records"))
         }
