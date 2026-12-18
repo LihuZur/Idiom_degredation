@@ -289,10 +289,24 @@ class DecoderRunner(Model):
         layer: int,
         delta: torch.Tensor | None,
     ) -> list[float] | None:
+        """One push (or none): see `score_options_steered_multi`."""
+        got = self.score_options_steered_multi(fi, options, span_in_text, layer, [delta])
+        return None if got is None else got[0]
+
+    def score_options_steered_multi(
+        self,
+        fi: FormattedInput,
+        options: list[str],
+        span_in_text: tuple[str, int, int],
+        layer: int,
+        deltas: list[torch.Tensor | None],
+        chunk_rows: int = 12,
+    ) -> list[list[float]] | None:
         """Sum of log-probabilities of each option as the continuation of the item's prompt (as `score_options`),
-        with `delta` added after decoder block `layer` at the last token of a character span. `span_in_text` =
-        (text that appears verbatim in the prompt, lo, hi). Options are right-padded, so the pushed position is the
-        same token in every row. None if the span cannot be located."""
+        once per push in `deltas` (None = no push), each added after decoder block `layer` at the last token of a
+        character span. `span_in_text` = (text that appears verbatim in the prompt, lo, hi). All pushes for one prompt
+        run batched (one row per push and option, `chunk_rows` rows per forward pass); rows are right-padded, so the
+        pushed position is the same token in every row. None if the span cannot be located."""
         text, lo, hi = span_in_text
         prompt = self._build_prompt(fi)
         start = prompt.find(text)
@@ -302,33 +316,41 @@ class DecoderRunner(Model):
         if got is None:
             return None
         p_ids, pos = got
-        rows: list[tuple[list[int], int]] = []
+        opt_rows: list[tuple[list[int], int]] = []
         for o in options:
             f_ids = list(self._tokenizer(prompt + o)["input_ids"])
             if f_ids[: len(p_ids)] != p_ids:
                 return None  # prompt tokens changed when the option was appended
-            rows.append((f_ids, len(f_ids) - len(p_ids)))
-        width = max(len(r[0]) for r in rows)
+            opt_rows.append((f_ids, len(f_ids) - len(p_ids)))
+        rows = [(d, o) for d in range(len(deltas)) for o in range(len(options))]
+        flat: list[float] = []
         pad = int(self._tokenizer.pad_token_id)
-        ids = torch.tensor([r[0] + [pad] * (width - len(r[0])) for r in rows], device=self.device)
-        mask = torch.tensor(
-            [[1] * len(r[0]) + [0] * (width - len(r[0])) for r in rows], device=self.device
-        )
-        handle = self._steer_hook(layer, pos, delta) if delta is not None else None
-        try:
-            with torch.no_grad():
-                logp = torch.log_softmax(
-                    self._model(input_ids=ids, attention_mask=mask).logits.float(), dim=-1
-                )
-        finally:
-            if handle is not None:
-                handle.remove()
-        out: list[float] = []
-        for j, (f_ids, k) in enumerate(rows):
-            n = len(f_ids)
-            target = ids[j, n - k : n]
-            out.append(float(logp[j, n - k - 1 : n - 1].gather(1, target.unsqueeze(1)).sum()))
-        return out
+        for c in range(0, len(rows), chunk_rows):
+            part = rows[c : c + chunk_rows]
+            seqs = [opt_rows[o][0] for _, o in part]
+            width = max(len(q) for q in seqs)
+            ids = torch.tensor([q + [pad] * (width - len(q)) for q in seqs], device=self.device)
+            mask = torch.tensor(
+                [[1] * len(q) + [0] * (width - len(q)) for q in seqs], device=self.device
+            )
+            ds = [deltas[d] for d, _ in part]
+            handle = None
+            if any(x is not None for x in ds):
+                ref = next(x for x in ds if x is not None)
+                mat = torch.stack([x if x is not None else torch.zeros_like(ref) for x in ds])
+                handle = self._steer_hook(layer, pos, mat)
+            try:
+                with torch.no_grad():
+                    logits = self._model(input_ids=ids, attention_mask=mask).logits
+            finally:
+                if handle is not None:
+                    handle.remove()
+            for j, (_, o) in enumerate(part):
+                f_ids, k = opt_rows[o]
+                n = len(f_ids)
+                lp = torch.log_softmax(logits[j, n - k - 1 : n - 1].float(), dim=-1)
+                flat.append(float(lp.gather(1, ids[j, n - k : n].unsqueeze(1)).sum()))
+        return [flat[d * len(options) : (d + 1) * len(options)] for d in range(len(deltas))]
 
     def hidden_states(
         self, fi: FormattedInput, text: str, span: tuple[int, int] | None

@@ -16,6 +16,10 @@ nothing: IdioSteer's sign asymmetry).
   python -m scripts.steer_necessity run --config configs/eval/llama3p2_3b_instruct.yaml \\
       --layers-from local/audit/t4_run_2026-12-09/chosen_layers.csv --out-dir results_steer
   python -m scripts.steer_necessity summary --out-dir results_steer
+
+Resumable (author rule 2026-12-18): progress is appended every 25 pairs to `<model>_<dataset>_steer.partial.csv`, with
+the processed pair ids in `.done.txt`; the direction and calibration are cached (`_steer_calibration.json`,
+`_steer_direction.npy`). A rerun continues where it stopped; a finished model (`_steer.csv`) is skipped.
 """
 
 import json
@@ -43,16 +47,18 @@ INJECT_LAYER = 2  # IdioSteer §5: Li = 2 for all models
 FACTOR_GRID = (0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0)
 N_RANDOM = 3
 N_CALIB = 60
+FLUSH_EVERY = 25
 Condition = tuple[str, str, float, torch.Tensor | None]
+Ref = tuple[
+    np.ndarray, float, float, float
+]  # unit direction, ||mean difference||, rescale mid, rescale half
 
 
 def _prompt_for(runner: DecoderRunner, text: str, context: str) -> tuple[str, int]:
     return (text, 0) if context == "bare" else template_prompt(runner, text)
 
 
-def _direction(
-    runner: DecoderRunner, sents: list[dict[str, Any]], layer: int, context: str
-) -> tuple[np.ndarray, float, float, float]:
+def _direction(runner: DecoderRunner, sents: list[dict[str, Any]], layer: int, context: str) -> Ref:
     """Unit direction at `layer`, raw mean-difference norm, and the (+1 figurative / -1 literal) rescaling."""
     acts: list[np.ndarray] = []
     labels: list[int] = []
@@ -72,11 +78,7 @@ def _direction(
 
 
 def _calibrate(
-    runner: DecoderRunner,
-    sents: list[dict[str, Any]],
-    ref: tuple[np.ndarray, float, float, float],
-    layer: int,
-    context: str,
+    runner: DecoderRunner, sents: list[dict[str, Any]], ref: Ref, layer: int, context: str
 ) -> tuple[float, list[dict[str, float]]]:
     """Smallest grid factor at which pushed IdioLink figurative sentences reach the literal mean at `layer`."""
     v, s_md, mid, half = ref
@@ -95,6 +97,32 @@ def _calibrate(
         if curve[-1]["mean_score"] <= -1:
             return f, curve
     return FACTOR_GRID[-1], curve
+
+
+def _setup(
+    runner: DecoderRunner, sents: list[dict[str, Any]], layer: int, context: str, base: str
+) -> tuple[Ref, float, list[dict[str, float]]]:
+    """Direction and calibrated factor, from the cache if a previous (interrupted) run saved them."""
+    cal_path, vec_path = Path(f"{base}_calibration.json"), Path(f"{base}_direction.npy")
+    if cal_path.exists() and vec_path.exists():
+        c = json.loads(cal_path.read_text())
+        ref: Ref = (np.load(vec_path), float(c["s_md"]), float(c["mid"]), float(c["half"]))
+        return ref, float(c["calibrated_factor"]), list(c["curve"])
+    ref = _direction(runner, sents, layer, context)
+    f_cal, curve = _calibrate(runner, sents, ref, layer, context)
+    np.save(vec_path, ref[0])
+    cal = {
+        "layer": layer,
+        "context": context,
+        "inject_layer": INJECT_LAYER,
+        "s_md": ref[1],
+        "mid": ref[2],
+        "half": ref[3],
+        "calibrated_factor": f_cal,
+        "curve": curve,
+    }
+    cal_path.write_text(json.dumps(cal, indent=1))
+    return ref, f_cal, curve
 
 
 def _conditions(v: np.ndarray, s_md: float, f_cal: float) -> list[Condition]:
@@ -122,7 +150,8 @@ def _score_pair(
     pair: tuple[str, Any, Any],
     conditions: list[Condition],
 ) -> list[dict[str, Any]]:
-    """All conditions for one pair; [] unless both versions are answered correctly without a push."""
+    """All conditions for one pair, batched per version; [] unless both versions are answered correctly without a
+    push (the two unpushed baselines are scored first, so a rejected pair costs two small passes)."""
     pid, ex_i, ex_l = pair
     meta = ex_i.meta.get("idiom") or {}
     if ex_l is None or is_heldout(str(meta.get("midas_ids", ""))):
@@ -136,17 +165,23 @@ def _score_pair(
         "idiomatic": (evaluator.format(ex_i), (ex_i.x, *meta["idiomatic_span"])),
         "literal": (evaluator.format(ex_l), (ex_l.x, *meta["literal_span"])),
     }
+    scored: dict[int, list[float]] = {}
+    for pushed in (False, True):  # unpushed baselines first: both must be right
+        for target in ("idiomatic", "literal"):
+            fi, span = version[target]
+            idx = [
+                n for n, c in enumerate(conditions) if c[1] == target and (c[0] != "none") == pushed
+            ]
+            got = runner.score_options_steered_multi(
+                fi, texts, span, INJECT_LAYER, [conditions[n][3] for n in idx]
+            )
+            if got is None or (not pushed and any(int(np.argmax(g)) != gold for g in got)):
+                return []
+            scored.update(dict(zip(idx, got, strict=True)))
     recs: list[dict[str, Any]] = []
-    for cond, target, k, delta in conditions:
-        fi, span = version[target]
-        sc = runner.score_options_steered(fi, texts, span, INJECT_LAYER, delta)
-        if sc is None:
-            return []
-        p = np.exp(np.array(sc) - max(sc))
+    for n, (cond, target, k, _) in enumerate(conditions):
+        p = np.exp(np.array(scored[n]) - max(scored[n]))
         p /= p.sum()
-        ok = int(int(np.argmax(p)) == gold)
-        if cond == "none" and not ok:
-            return []
         recs.append(
             {
                 "model": model,
@@ -156,10 +191,27 @@ def _score_pair(
                 "target": target,
                 "factor": k,
                 "p_gold": float(p[gold]),
-                "correct": ok,
+                "correct": int(int(np.argmax(p)) == gold),
             }
         )
     return recs
+
+
+def _flush(rows: list[dict[str, Any]], ids: list[str], partial: Path, done_file: Path) -> None:
+    if rows:
+        pd.DataFrame(rows).to_csv(partial, mode="a", header=not partial.exists(), index=False)
+    with done_file.open("a", encoding="utf-8") as f:
+        f.writelines(i + "\n" for i in ids)
+
+
+def _resume_state(partial: Path, done_file: Path) -> tuple[set[str], int]:
+    done = set(done_file.read_text(encoding="utf-8").split()) if done_file.exists() else set()
+    kept = (
+        len({str(r["id"]) for r in pd.read_csv(partial).to_dict("records")})
+        if partial.exists()
+        else 0
+    )
+    return done, kept
 
 
 @click.group()
@@ -176,7 +228,10 @@ def main() -> None:
 @click.option("--dataset", default="mnli_full", show_default=True)
 @click.option("--out-dir", type=click.Path(path_type=Path), default=Path("results_steer"))
 @click.option(
-    "--limit-pairs", type=int, default=None, help="First N kept pairs only (a quick check)."
+    "--limit-pairs",
+    type=int,
+    default=None,
+    help="Stop at N kept pairs (a quick check; progress is kept).",
 )
 @click.option(
     "--limit-sentences",
@@ -193,12 +248,16 @@ def run(
     limit_pairs: int | None,
     limit_sentences: int | None,
 ) -> None:
-    """Direction, calibration and all push conditions for one model."""
+    """Direction, calibration and all push conditions for one model (resumes an interrupted run)."""
     cfg = EvalConfig.model_validate(yaml.safe_load(config.read_text()))
-    stem = cfg.model.replace("/", "_")
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"{stem}_{dataset}_steer.csv"
-    if path.exists() and limit_pairs is None:
+    base = str(out_dir / f"{cfg.model.replace('/', '_')}_{dataset}_steer")
+    path, partial, done_file = (
+        Path(f"{base}.csv"),
+        Path(f"{base}.partial.csv"),
+        Path(f"{base}.done.txt"),
+    )
+    if path.exists():
         click.echo(f"{cfg.model}: done, skipped")
         return
     chosen = {str(r["model"]): r for r in pd.read_csv(layers_from).to_dict("records")}
@@ -212,8 +271,7 @@ def run(
     if limit_sentences:
         pick = np.random.default_rng(0).choice(len(sents), limit_sentences, replace=False)
         sents = [sents[i] for i in sorted(pick)]
-    ref = _direction(runner, sents, layer, context)
-    f_cal, curve = _calibrate(runner, sents, ref, layer, context)
+    ref, f_cal, curve = _setup(runner, sents, layer, context, base)
     click.echo(
         f"{cfg.model}: layer {layer} ({context}), ||mean diff|| {ref[1]:.3g}, calibrated factor {f_cal}"
     )
@@ -224,31 +282,38 @@ def run(
         var: {r.id: r for r in evaluator.load_rows(Path("datasets_out") / dataset / f"{var}.csv")}
         for var in ("idiomatic", "span_literal")
     }
-    out: list[dict[str, Any]] = []
-    done = 0
+    done, kept = _resume_state(partial, done_file)
+    if done:
+        click.echo(f"  resuming: {len(done)} pairs already processed, {kept} kept")
+    buf: list[dict[str, Any]] = []
+    buf_ids: list[str] = []
     for i, ex_i in rows["idiomatic"].items():
+        if i in done:
+            continue
+        if limit_pairs and kept >= limit_pairs:
+            break
         recs = _score_pair(
             runner, evaluator, cfg.model, (i, ex_i, rows["span_literal"].get(i)), conditions
         )
-        if recs:
-            out += recs
-            done += 1
-            if done % 50 == 0:
-                click.echo(f"  {done} pairs kept")
-        if limit_pairs and done >= limit_pairs:
-            break
-    pd.DataFrame(out).to_csv(path, index=False)
-    calib = {
-        "model": cfg.model,
-        "layer": layer,
-        "context": context,
-        "inject_layer": INJECT_LAYER,
-        "s_md": ref[1],
-        "calibrated_factor": f_cal,
-        "curve": curve,
-    }
-    (out_dir / f"{stem}_{dataset}_steer_calibration.json").write_text(json.dumps(calib, indent=1))
-    click.echo(f"{cfg.model}: wrote {path} ({done} pairs right in both versions)")
+        buf += recs
+        buf_ids.append(i)
+        kept += bool(recs)
+        if len(buf_ids) >= FLUSH_EVERY:
+            _flush(buf, buf_ids, partial, done_file)
+            done |= set(buf_ids)
+            buf, buf_ids = [], []
+            click.echo(f"  {len(done)} of {len(rows['idiomatic'])} processed, {kept} kept (saved)")
+    _flush(buf, buf_ids, partial, done_file)
+    if limit_pairs:
+        click.echo(
+            f"{cfg.model}: stopped at {kept} kept pairs (--limit-pairs); progress kept in {partial}"
+        )
+        return
+    if partial.exists():
+        partial.replace(path)
+    else:
+        pd.DataFrame().to_csv(path, index=False)
+    click.echo(f"{cfg.model}: wrote {path} ({kept} pairs right in both versions)")
 
 
 def _break_rates(recs: list[dict[str, Any]]) -> dict[tuple[str, str, str, float], float]:
