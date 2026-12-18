@@ -475,6 +475,7 @@ def main(
         n_random=n_random,
         chunk=chunk,
         prior_usage=prior_usage(usage_from),
+        on_progress=lambda msg: click.echo(msg, err=False),
     )
     counts = write_outputs(
         target,

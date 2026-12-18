@@ -556,6 +556,7 @@ def generate_insert(
     n_random: int = N_RANDOM,
     chunk: int | None = None,
     prior_usage: Mapping[str, int] | None = None,
+    on_progress: Callable[[str], None] | None = None,
 ) -> list[Outcome]:
     """Items whose original already contains a bank idiom are skipped without an AI call.
 
@@ -598,6 +599,12 @@ def generate_insert(
             n_fit=n_fit,
             n_random=n_random,
         )
+        if on_progress is not None:
+            finished = min(start + size, len(pending))
+            ok = sum(1 for o in done.values() if o.ok)
+            on_progress(
+                f"  {finished} of {len(pending)} items processed, {ok} pairs so far (replies cached)"
+            )
     return [done[i.id] for i in items]
 
 
