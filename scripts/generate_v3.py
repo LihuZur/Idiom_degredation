@@ -303,6 +303,13 @@ def _filter_candidates(
 )
 @click.option("--workers", type=int, default=8, show_default=True)
 @click.option(
+    "--pool",
+    "pool_name",
+    default=None,
+    help="Pool folder under --pools (default: the dataset's standard pool). Full study, Social IQa: siqa_train "
+    "(the validation pool has only 1,954 items; author 2026-12-18). Recorded in generation.meta.json.",
+)
+@click.option(
     "--pools", type=click.Path(path_type=Path), default=Path("datasets_out/wide"), show_default=True
 )
 @click.option(
@@ -344,12 +351,13 @@ def main(
     chunk: int | None,
     usage_from: tuple[Path, ...],
     workers: int,
+    pool_name: str | None,
     pools: Path,
     out_dir: Path,
     cache_dir: Path,
 ) -> None:
     """Insert an idiom and build its literal version for a stratified sample of one dataset."""
-    pool_csv = pools / _POOLS[dataset] / "original.csv"
+    pool_csv = pools / (pool_name or _POOLS[dataset]) / "original.csv"
     items_all, pool_rows = load_pool(pool_csv, dataset)
     used = set(EXAMPLE_IDS)
     if exclude_all_earlier:
