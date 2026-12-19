@@ -126,3 +126,21 @@ def test_four_groups_and_contrasts():
     assert lit["p"] > 0.05
     ctrl = random_control(chosen, n_perm=300).iloc[0]
     assert ctrl["real_p"] < 0.01 and abs(ctrl["real_diff_sd"]) > ctrl["random_max_abs_diff_sd"]
+
+
+def test_whitening_recovers_direction_under_massive_activation() -> None:
+    """One huge, label-unrelated dimension (Gemma-3 style) hides the signal in raw space; whitening recovers it."""
+    from analysis.figurative import cv_auc_by_layer, whiten, whiten_stats  # noqa: PLC0415
+
+    rng = np.random.default_rng(0)
+    n, hidden = 400, 64
+    labels = np.arange(n) % 2
+    acts = rng.normal(size=(n, 1, hidden)).astype(np.float32)
+    acts[:, 0, 1:] += 0.4 * labels[:, None]  # weak signal spread over many dimensions
+    acts[:, 0, 0] = rng.normal(scale=1e4, size=n)  # massive activation, pure noise
+    folds = np.arange(n) % 5
+    raw = float(cv_auc_by_layer(acts, labels, folds).mean())
+    mu, sd = whiten_stats(acts)
+    whit = float(cv_auc_by_layer(whiten(acts, mu, sd), labels, folds).mean())
+    assert raw < 0.7
+    assert whit > 0.95

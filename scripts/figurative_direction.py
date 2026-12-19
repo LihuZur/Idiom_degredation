@@ -11,6 +11,8 @@ meeting of 2026-12-04 (plan v3 D1, D2) it is built on the IdioLink train split a
   python -m scripts.figurative_direction run --config configs/eval/qwen3p5_7b_instruct.yaml   # Colab GPU
   python -m scripts.figurative_direction summary      # local, from the downloaded CSVs
 
+Gemma-3: add `--whiten` and a separate `--out-dir` (massive activations, IdioSteer App. R; plan O59).
+
 `run` writes `<model>_validity.csv` (held-out AUC per context and layer) and `<model>_scores.csv` (idiom scores
 per context and layer, joined with correctness and p_gold from --results-dir) to --out-dir; a model with both files
 is skipped, so a stopped Colab session resumes. Pairs whose idiom is a held-out IdioLink idiom are left out
@@ -47,6 +49,8 @@ from analysis.figurative import (
     rescale,
     scale_reference,
     score_vs_pgold,
+    whiten,
+    whiten_stats,
 )
 from analysis.interp import group_of
 from augmentation.heldout_idioms import is_heldout
@@ -150,6 +154,7 @@ def _poc_rows(
     results_dir: Path,
     directions: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
     random: dict[str, list[tuple[np.ndarray, np.ndarray, np.ndarray]]],
+    stats: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> list[dict[str, Any]]:
     evaluator = get_evaluator(dataset)(cfg)
     rows = {
@@ -194,13 +199,15 @@ def _poc_rows(
             "group": group_of(lit_c, idi_c),
             "pg_lit": t["span_literal"].get("p_gold"),
             "pg_idi": t["idiomatic"].get("p_gold"),
+            "whitened": int(stats is not None),
         }
         for context, (v, mid, half) in directions.items():
-            s_idi = rescale(project(acts["idi"], v), mid, half)[0]
-            s_lit = rescale(project(acts["lit"], v), mid, half)[0]
-            s_rand = [
-                rescale(project(acts["idi"], rv), rm, rh)[0] for rv, rm, rh in random[context]
-            ]
+            a_idi, a_lit = acts["idi"], acts["lit"]
+            if stats is not None:
+                a_idi, a_lit = whiten(a_idi, *stats[context]), whiten(a_lit, *stats[context])
+            s_idi = rescale(project(a_idi, v), mid, half)[0]
+            s_lit = rescale(project(a_lit, v), mid, half)[0]
+            s_rand = [rescale(project(a_idi, rv), rm, rh)[0] for rv, rm, rh in random[context]]
             n_layers = len(s_idi)
             out += [
                 {
@@ -237,6 +244,13 @@ def _poc_rows(
     show_default=True,
     help="Held-out check: 5 idiom-disjoint folds (test A), or each idiom held out in turn (IdioLink, plan v3 D2).",
 )
+@click.option(
+    "--whiten/--no-whiten",
+    "do_whiten",
+    default=False,
+    help="Z-score every dimension (per layer, statistics from the direction sentences) before building and reading"
+    " the direction: needed for Gemma-3's massive activations (IdioSteer App. R; plan O59). Use a separate --out-dir.",
+)
 def run(
     configs: tuple[Path, ...],
     sentences: Path,
@@ -245,6 +259,7 @@ def run(
     results_dir: Path,
     out_dir: Path,
     folds: str,
+    do_whiten: bool,
 ) -> None:
     """Directions, held-out validity and idiom scores for each model."""
     sents = read_jsonl(sentences)
@@ -262,8 +277,13 @@ def run(
         validity: list[dict[str, Any]] = []
         directions: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         random: dict[str, list[tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
+        stats: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         for context in CONTEXTS:
             acts, keep = _collect(runner, sents, context)
+            if do_whiten:
+                # label-free statistics over all direction sentences (held-out folds included, as IdioSteer App. R)
+                stats[context] = whiten_stats(acts)
+                acts = whiten(acts, *stats[context])
             labels = np.array([sents[n]["label"] for n in keep])
             names = [sents[n]["idiom"] for n in keep]
             fold_of = idiom_folds(names, k=len(set(names)) if folds == "idiom" else 5)
@@ -278,6 +298,7 @@ def run(
                     "sentences": len(keep),
                     "auc_mean": float(np.nanmean(cv[:, k])),
                     "auc_min": float(np.nanmin(cv[:, k])),
+                    "whitened": int(do_whiten),
                 }
                 for k in range(n_layers)
             ]
@@ -290,7 +311,15 @@ def run(
             del acts
         scores: list[dict[str, Any]] = []
         for task in tasks.split(","):
-            scores += _poc_rows(runner, cfg, f"{task}{suffix}", results_dir, directions, random)
+            scores += _poc_rows(
+                runner,
+                cfg,
+                f"{task}{suffix}",
+                results_dir,
+                directions,
+                random,
+                stats if do_whiten else None,
+            )
         pd.DataFrame(validity).to_csv(vpath, index=False)
         pd.DataFrame(scores).to_csv(spath, index=False)
         click.echo(f"{cfg.model}: wrote {vpath.name}, {spath.name} ({len(scores)} score rows)")

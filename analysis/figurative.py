@@ -43,6 +43,18 @@ def md_direction(acts: np.ndarray, labels: np.ndarray) -> np.ndarray:
     return diff / np.maximum(np.linalg.norm(diff, axis=1, keepdims=True), 1e-12)
 
 
+def whiten_stats(acts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-dimension mean and standard deviation per layer, [n, layers, hidden] -> two [layers, hidden] arrays.
+    Massive-activation dimensions (Gemma-3) otherwise dominate projections and cosines (IdioSteer App. R)."""
+    a = acts.astype(np.float32)
+    return a.mean(axis=0), np.maximum(a.std(axis=0), 1e-6)
+
+
+def whiten(acts: np.ndarray, mu: np.ndarray, sd: np.ndarray) -> np.ndarray:
+    """Z-score every dimension with `whiten_stats` (works for [n, layers, hidden] and [layers, hidden])."""
+    return ((acts.astype(np.float32) - mu) / sd).astype(np.float32)
+
+
 def project(acts: np.ndarray, direction: np.ndarray) -> np.ndarray:
     """[n, layers, hidden] x [layers, hidden] -> [n, layers]."""
     return np.einsum("nlh,lh->nl", acts.astype(np.float32), direction)

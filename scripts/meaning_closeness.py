@@ -28,7 +28,7 @@ import yaml
 
 import eval as eval_package  # pyright: ignore[reportUnusedImport]  # noqa: F401  (registers evaluators)
 import models as models_package  # pyright: ignore[reportUnusedImport]  # noqa: F401
-from analysis.figurative import four_groups, group_contrasts, perm_p_fast
+from analysis.figurative import four_groups, group_contrasts, perm_p_fast, whiten, whiten_stats
 from analysis.interp import group_of
 from augmentation.heldout_idioms import is_heldout
 from eval.config import EvalConfig
@@ -54,7 +54,16 @@ def main() -> None:
 @click.option("--results-dir", type=click.Path(exists=True, path_type=Path), required=True)
 @click.option("--out-dir", type=click.Path(path_type=Path), default=Path("results_meaning"))
 @click.option("--limit", type=int, default=None, help="First N pairs only (a quick check).")
-def run(config: Path, dataset: str, results_dir: Path, out_dir: Path, limit: int | None) -> None:
+@click.option(
+    "--whiten/--no-whiten",
+    "do_whiten",
+    default=False,
+    help="Z-score every dimension per layer (statistics over all pairs' states, both versions) before the cosines:"
+    " needed for Gemma-3's massive activations (IdioSteer App. R; plan O59). Use a separate --out-dir.",
+)
+def run(
+    config: Path, dataset: str, results_dir: Path, out_dir: Path, limit: int | None, do_whiten: bool
+) -> None:
     """Closeness per pair and layer for one model; joined with its correctness from --results-dir."""
     cfg = EvalConfig.model_validate(yaml.safe_load(config.read_text()))
     stem = cfg.model.replace("/", "_")
@@ -73,7 +82,7 @@ def run(config: Path, dataset: str, results_dir: Path, out_dir: Path, limit: int
     runner = cast(type[DecoderRunner], get_model_class(cfg.model))(
         get_model_spec(cfg.model), precision=cfg.precision
     )
-    out: list[dict[str, Any]] = []
+    kept: list[tuple[dict[str, Any], tuple[np.ndarray, ...]]] = []
     ids = list(rows["idiomatic"])[:limit] if limit else list(rows["idiomatic"])
     skipped = 0
     for n, i in enumerate(ids):
@@ -98,7 +107,6 @@ def run(config: Path, dataset: str, results_dir: Path, out_dir: Path, limit: int
             skipped += 1
             continue
         (s_idi, l_idi), (s_lit, l_lit) = states
-        meaning, answer = _cos(s_idi, s_lit), _cos(l_idi, l_lit)
         lit_c, idi_c = int(bool(t["span_literal"]["correct"])), int(bool(t["idiomatic"]["correct"]))
         base = {
             "model": cfg.model,
@@ -107,7 +115,22 @@ def run(config: Path, dataset: str, results_dir: Path, out_dir: Path, limit: int
             "idiom": meta.get("idiom", ""),
             "log_freq": meta.get("log_freq"),
             "group": group_of(lit_c, idi_c),
+            "whitened": int(do_whiten),
         }
+        kept.append((base, (s_idi, s_lit, l_idi, l_lit)))
+        if (n + 1) % 50 == 0:
+            click.echo(f"  {n + 1} / {len(ids)} pairs", err=False)
+    span_stats = last_stats = None
+    if do_whiten and kept:
+        span_stats = whiten_stats(np.stack([x for _, st in kept for x in st[:2]]))
+        last_stats = whiten_stats(np.stack([x for _, st in kept for x in st[2:]]))
+    out: list[dict[str, Any]] = []
+    for base, st in kept:
+        s_idi, s_lit, l_idi, l_lit = st
+        if span_stats is not None and last_stats is not None:
+            s_idi, s_lit = whiten(s_idi, *span_stats), whiten(s_lit, *span_stats)
+            l_idi, l_lit = whiten(l_idi, *last_stats), whiten(l_lit, *last_stats)
+        meaning, answer = _cos(s_idi, s_lit), _cos(l_idi, l_lit)
         n_layers = len(meaning)
         out += [
             {
@@ -119,8 +142,6 @@ def run(config: Path, dataset: str, results_dir: Path, out_dir: Path, limit: int
             }
             for k in range(n_layers)
         ]
-        if (n + 1) % 50 == 0:
-            click.echo(f"  {n + 1} / {len(ids)} pairs", err=False)
     pd.DataFrame(out).to_csv(path, index=False)
     click.echo(f"{cfg.model}: wrote {path} ({len(out)} rows; {skipped} pairs skipped)")
 
