@@ -115,3 +115,11 @@ class CosmosQaNoCtxEvaluator(_McContextEvaluator):
 @register_evaluator("siqa_v3poc3")
 class SiqaV3Poc3Evaluator(_McContextEvaluator):
     dataset = "siqa_v3poc3"
+
+
+# Full study, Social IQa (plan v3 O62, 2026-12-19): 960 pairs (320 per label) from the train split that passed luna
+# (3 votes) and the blind Claude review (lenient parts re-checked), words kept >= 80%, at most 5 per idiom. Same prompt
+# and parser as the POC-3 Social IQa set. Pre-registration: PREREGISTRATION_dataset2_SIQA_2026-12-18.md.
+@register_evaluator("siqa_full")
+class SiqaFullEvaluator(_McContextEvaluator):
+    dataset = "siqa_full"

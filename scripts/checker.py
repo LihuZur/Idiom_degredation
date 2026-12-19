@@ -753,8 +753,12 @@ def positions_cmd(runs: tuple[Path, ...]) -> None:
         )
 
 
-def _pool_info(pools: Path, d: str) -> tuple[dict[str, dict[str, str]], tuple[int, int]]:
-    with (pools / _POOL_DIRS[d] / "original.csv").open(encoding="utf-8", newline="") as f:
+def _pool_info(
+    pools: Path, d: str, pool_name: str | None = None
+) -> tuple[dict[str, dict[str, str]], tuple[int, int]]:
+    with (pools / (pool_name or _POOL_DIRS[d]) / "original.csv").open(
+        encoding="utf-8", newline=""
+    ) as f:
         pool = {r["id"]: r for r in csv.DictReader(f)}
     return pool, length_bins([len(r["x"].split()) for r in pool.values()])
 
@@ -876,6 +880,12 @@ def combine_cmd(verdict_files: tuple[Path, ...], review_files: tuple[Path, ...],
 @click.option("--seed", type=int, default=0, show_default=True)
 @click.option("--suffix", default="_full", show_default=True)
 @click.option(
+    "--pool",
+    "pool_name",
+    default=None,
+    help="Pool folder under --pools (default: the dataset's standard pool; Social IQa full study: siqa_train).",
+)
+@click.option(
     "--pools", type=click.Path(path_type=Path), default=Path("datasets_out/wide"), show_default=True
 )
 @click.option(
@@ -895,13 +905,14 @@ def select_cmd(
     cap: int,
     seed: int,
     suffix: str,
+    pool_name: str | None,
     pools: Path,
     out_root: Path,
     allow_short: bool,
 ) -> None:
     """Final full-study dataset: words-kept threshold, idiom cap, equal labels, pool-like strata (plan O53)."""
     accepted = {k for k, v in _load_verdicts(verdicts).items() if not v.rejects}
-    pool, cuts = _pool_info(pools, dataset)
+    pool, cuts = _pool_info(pools, dataset, pool_name)
     pairs: list[Pair] = []
     rows: dict[str, dict[str, dict[str, str]]] = {
         "original": {},
@@ -987,9 +998,15 @@ def select_cmd(
 )
 @click.option("--dataset", type=click.Choice(_DATASETS), required=True)
 @click.option(
+    "--pool",
+    "pool_name",
+    default=None,
+    help="Pool folder under --pools (default: the dataset's standard pool; Social IQa full study: siqa_train).",
+)
+@click.option(
     "--pools", type=click.Path(path_type=Path), default=Path("datasets_out/wide"), show_default=True
 )
-def gates_cmd(data_dir: Path, dataset: str, pools: Path) -> None:
+def gates_cmd(data_dir: Path, dataset: str, pool_name: str | None, pools: Path) -> None:
     """Data-only reports to read before any model is run (plan O53 f): labels, strata vs pool, words kept, idiom
     reuse, list positions, idiom properties vs the bank, file hashes. Nothing is removed."""
     from scipy.stats import chisquare  # noqa: PLC0415
@@ -997,7 +1014,7 @@ def gates_cmd(data_dir: Path, dataset: str, pools: Path) -> None:
     from augmentation.idiom_generation import load_inventory  # noqa: PLC0415
     from data.norms.inventory import DEFAULT_FINAL_PATH, DEFAULT_MAGPIE_EXT_PATH  # noqa: PLC0415
 
-    pool, cuts = _pool_info(pools, dataset)
+    pool, cuts = _pool_info(pools, dataset, pool_name)
     with (data_dir / "idiomatic.csv").open(encoding="utf-8", newline="") as f:
         idi = list(csv.DictReader(f))
     recs = [json.loads(r["meta"])["idiom"] for r in idi]
