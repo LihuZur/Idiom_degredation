@@ -15,6 +15,7 @@ with the idiom; `def_overlap` is stored so the analysis can control for it.
 Resumable (author rule 2026-12-18): progress appended every 50 pairs to `<model>_meaning_test.partial.csv` (with the
 processed ids in `.done.txt`); a rerun continues; a finished model (`_meaning_test.csv`) is skipped.
 
+  python -m scripts.meaning_test freeze --distractors local/audit/meaning_test_v2   # on the Mac (needs the inventory)
   python -m scripts.meaning_test run --config configs/eval/qwen3p5_4b.yaml --out-dir results_meaning_test
   python -m scripts.meaning_test summary --out-dir results_meaning_test --results-dir results_full
 """
@@ -44,6 +45,7 @@ from models.registry import get_model_class, get_model_spec
 
 LETTERS = ("A", "B", "C", "D")
 FLUSH_EVERY = 50
+FROZEN_NAME = "questions_v2.jsonl"  # frozen version-2 questions (see `freeze`)
 MAX_DISTRACTOR_OVERLAP = 0.5  # distractor definitions must not paraphrase the correct one
 _STOP = {
     "a",
@@ -175,6 +177,27 @@ def _question(it: dict[str, Any], twin: bool = False) -> FormattedInput:
     )
 
 
+def _v2_items(distractors: Path) -> list[dict[str, Any]]:
+    """Version-2 items restricted to the ids that passed the blind review (`valid_ids.csv`)."""
+    items = build_items(distractors=distractors)
+    if (distractors / "valid_ids.csv").exists():
+        valid = set(pd.read_csv(distractors / "valid_ids.csv")["id"].astype(str))
+        items = [it for it in items if it["id"] in valid]
+    return items
+
+
+def _load_items(distractors: Path | None) -> list[dict[str, Any]]:
+    """The frozen version-2 questions if present (Colab: no idiom inventory needed), else built from the data."""
+    if distractors is None:
+        return build_items()
+    frozen = distractors / FROZEN_NAME
+    if not frozen.exists():
+        return _v2_items(distractors)
+    items = [json.loads(x) for x in frozen.read_text(encoding="utf-8").splitlines() if x.strip()]
+    click.echo(f"  {len(items)} frozen questions from {frozen}")
+    return items
+
+
 @click.group()
 def main() -> None:
     """Contextual meaning test (Proposal C)."""
@@ -207,10 +230,7 @@ def run(config: Path, out_dir: Path, limit: int | None, distractors: Path | None
     if path.exists():
         click.echo(f"{cfg.model}: done, skipped")
         return
-    items = build_items(distractors=distractors)
-    if distractors is not None and (distractors / "valid_ids.csv").exists():
-        valid = set(pd.read_csv(distractors / "valid_ids.csv")["id"].astype(str))
-        items = [it for it in items if it["id"] in valid]
+    items = _load_items(distractors)
     done = set(done_file.read_text(encoding="utf-8").split()) if done_file.exists() else set()
     if done:
         click.echo(f"  resuming: {len(done)} pairs already done")
@@ -272,6 +292,19 @@ def run(config: Path, out_dir: Path, limit: int | None, distractors: Path | None
         return
     partial.replace(path)
     click.echo(f"{cfg.model}: wrote {path}")
+
+
+@main.command()
+@click.option("--distractors", required=True, type=click.Path(exists=True, path_type=Path))
+def freeze(distractors: Path) -> None:
+    """Write the final version-2 questions (options in their exact order) to `<distractors>/questions_v2.jsonl`.
+    Run where the idiom inventory exists (the Mac); `run` then reads this file and needs no inventory (Colab)."""
+    items = _v2_items(distractors)
+    out = distractors / FROZEN_NAME
+    out.write_text(
+        "".join(json.dumps(it, ensure_ascii=False) + "\n" for it in items), encoding="utf-8"
+    )
+    click.echo(f"wrote {len(items)} questions to {out}")
 
 
 @main.command()
