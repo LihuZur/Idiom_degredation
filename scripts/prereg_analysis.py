@@ -360,6 +360,22 @@ def _all_models(x: pd.DataFrame) -> None:
         f"I2 = {100 * max(0.0, (q - (k - 1)) / q) if q > 0 else 0:.0f}%"
     )
     click.echo(
+        "  CAUTION: the random-effects estimate treats models as independent, but all models answer the same pairs;"
+        " the pair-level tests below are the valid ones (2026-12-23)."
+    )
+    st = _stack(x)
+    b, p = _logit(st, "err ~ version + C(model)", "version")
+    per_pair = cast(pd.DataFrame, x.groupby("id")[["idi_err", "lit_err"]].sum())
+    net = per_pair["idi_err"] - per_pair["lit_err"]
+    up, down = int((net > 0).sum()), int((net < 0).sum())
+    click.echo(
+        f"  ALL MODELS, pair-clustered logit (model fixed effects): version {b:+.3f}, one-sided p = {p:.4f}"
+    )
+    click.echo(
+        f"  ALL MODELS, each pair once: {up} pairs lean idiom-caused vs {down} literal-caused, one-sided sign p = "
+        f"{binomtest(up, up + down, 0.5, alternative='greater').pvalue:.4f}"
+    )
+    click.echo(
         f"  mean over models: twin minus original {100 * float(np.nanmean(x['L'] - x['O'])):+.2f} pts, "
         f"idiom minus original {100 * float(np.nanmean(x['I'] - x['O'])):+.2f} pts"
     )
