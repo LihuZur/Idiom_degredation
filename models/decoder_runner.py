@@ -224,6 +224,24 @@ class DecoderRunner(Model):
         last = torch.stack([h[0, -1] for h in out.hidden_states]).float().cpu()
         return span, last
 
+    def attention_from_last(self, text: str) -> tuple[torch.Tensor, list[tuple[int, int]]] | None:
+        """Attention weights from the last token of `text` (fed as is; where the answer is produced) to every token,
+        averaged over heads, for every layer: [layers, seq], plus the tokens' character offsets. Switches the model to
+        eager attention on first use (the default kernels do not return attention weights). Plan O64."""
+        try:
+            enc = self._tokenizer(text, return_tensors="pt", return_offsets_mapping=True)
+        except NotImplementedError:
+            return None
+        offsets = [(int(a), int(b)) for a, b in enc.pop("offset_mapping")[0].tolist()]
+        if not getattr(self, "_eager_attention", False):
+            self._model.set_attn_implementation("eager")
+            self._eager_attention = True
+        enc = {k: v.to(self.device) for k, v in enc.items()}
+        with torch.no_grad():
+            out = self._model(**enc, output_attentions=True)
+        rows = [a[0, :, -1, :].float().mean(dim=0) for a in out.attentions]
+        return torch.stack(rows).cpu(), offsets
+
     def decoder_layers(self) -> Any:
         """The model's list of decoder blocks (nested differently in multimodal checkpoints such as Gemma 3/4)."""
         n = int(getattr(self._model.config, "num_hidden_layers", 0) or 0)
