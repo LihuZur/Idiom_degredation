@@ -242,6 +242,23 @@ class DecoderRunner(Model):
         rows = [a[0, :, -1, :].float().mean(dim=0) for a in out.attentions]
         return torch.stack(rows).cpu(), offsets
 
+    def attention_matrix(self, text: str) -> tuple[torch.Tensor, list[tuple[int, int]]] | None:
+        """Full attention of `text` (fed as is), averaged over heads, for every layer: [layers, seq, seq] (row = query
+        token, column = attended token), plus the tokens' character offsets. Eager attention, as `attention_from_last`.
+        Used for the lookback measure of Ghosh et al. (ICLR 2027, eq. 4; plan O64, design amendment 2)."""
+        try:
+            enc = self._tokenizer(text, return_tensors="pt", return_offsets_mapping=True)
+        except NotImplementedError:
+            return None
+        offsets = [(int(a), int(b)) for a, b in enc.pop("offset_mapping")[0].tolist()]
+        if not getattr(self, "_eager_attention", False):
+            self._model.set_attn_implementation("eager")
+            self._eager_attention = True
+        enc = {k: v.to(self.device) for k, v in enc.items()}
+        with torch.no_grad():
+            out = self._model(**enc, output_attentions=True)
+        return torch.stack([a[0].float().mean(dim=0) for a in out.attentions]).cpu(), offsets
+
     def decoder_layers(self) -> Any:
         """The model's list of decoder blocks (nested differently in multimodal checkpoints such as Gemma 3/4)."""
         n = int(getattr(self._model.config, "num_hidden_layers", 0) or 0)

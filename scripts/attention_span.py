@@ -253,18 +253,18 @@ def holm(ps: dict[str, float]) -> dict[str, bool]:
     return out
 
 
-def _by(rows: list[Row], key: str) -> dict[str, list[Row]]:
+def by_key(rows: list[Row], key: str) -> dict[str, list[Row]]:
     out: dict[str, list[Row]] = {}
     for r in rows:
         out.setdefault(str(r[key]), []).append(r)
     return out
 
 
-def _shift_test(rows: list[Row], col: str, sign: int, label: str) -> None:
+def shift_test(rows: list[Row], col: str, sign: int, label: str) -> None:
     """A1 / A2: per model one-sided Wilcoxon (Holm) and each pair once (sign test on the model mean)."""
     alt = "greater" if sign > 0 else "less"
     ps: dict[str, float] = {}
-    for m, g in sorted(_by(rows, "model").items()):
+    for m, g in sorted(by_key(rows, "model").items()):
         v = np.array([float(r[col]) for r in g])
         ps[m] = float(cast(Any, wilcoxon(v, alternative=alt)).pvalue)
         click.echo(
@@ -272,7 +272,9 @@ def _shift_test(rows: list[Row], col: str, sign: int, label: str) -> None:
             f"{100 * float(np.mean(v * sign > 0)):.0f}%  one-sided p = {ps[m]:.4f}"
         )
     sig = holm(ps)
-    per_pair = [float(np.mean([float(r[col]) for r in g])) * sign for g in _by(rows, "id").values()]
+    per_pair = [
+        float(np.mean([float(r[col]) for r in g])) * sign for g in by_key(rows, "id").values()
+    ]
     up, down = sum(x > 0 for x in per_pair), sum(x < 0 for x in per_pair)
     p_pair = float(cast(Any, binomtest(up, up + down, alternative="greater")).pvalue)
     verdict = (
@@ -286,7 +288,7 @@ def _shift_test(rows: list[Row], col: str, sign: int, label: str) -> None:
 
 def _with_z(rows: list[Row], col: str) -> list[Row]:
     out: list[Row] = []
-    for g in _by(rows, "model").values():
+    for g in by_key(rows, "model").values():
         v = np.array([float(r[col]) for r in g])
         sd = float(v.std(ddof=1)) or 1.0
         out += [{**r, "z": (float(r[col]) - float(v.mean())) / sd} for r in g]
@@ -302,13 +304,13 @@ def _logit_p(d: pd.DataFrame, extra: str = "") -> tuple[float, float]:
     return b, p2 / 2 if b > 0 else 1 - p2 / 2
 
 
-def _link_test(rows: list[Row], col: str, err: str) -> dict[str, float]:
+def link_test(rows: list[Row], col: str, err: str) -> dict[str, float]:
     """A3: within-model z of `col` in `err` pairs vs pairs right in both."""
     zr = _with_z(rows, col)
     sub = [{**r, "y": int(r["group"] == err)} for r in zr if r["group"] in (err, "both_right")]
     d = pd.DataFrame(sub)
     lean = 0
-    for g in _by(sub, "model").values():
+    for g in by_key(sub, "model").values():
         hit = [float(r["z"]) for r in g if r["y"] == 1]
         rest = [float(r["z"]) for r in g if r["y"] == 0]
         lean += int(bool(hit) and float(np.mean(hit)) > float(np.mean(rest)))
@@ -317,22 +319,22 @@ def _link_test(rows: list[Row], col: str, err: str) -> dict[str, float]:
     worst = (
         max(_logit_p(cast(pd.DataFrame, d[d["id"] != i]))[1] for i in ids) if ids else float("nan")
     )
-    by_pair = _by(zr, "id")
+    by_pair = by_key(zr, "id")
     mean_z = {i: float(np.mean([float(r["z"]) for r in g])) for i, g in by_pair.items()}
     any_err = [mean_z[i] for i, g in by_pair.items() if any(r["group"] == err for r in g)]
     all_right = [
         mean_z[i] for i, g in by_pair.items() if all(r["group"] == "both_right" for r in g)
     ]
     p_pair = float(cast(Any, mannwhitneyu(any_err, all_right, alternative="greater")).pvalue)
-    n_models = len(_by(sub, "model"))
+    n_models = len(by_key(sub, "model"))
     return {"lean": lean, "models": n_models, "b": b, "p": p, "loo": worst, "pair": p_pair}
 
 
-def _covariate_p(rows: list[Row]) -> float:
+def covariate_p(rows: list[Row], col: str = "dS") -> float:
     """A3 with the token-count difference as a covariate."""
     dn = np.array([float(r["dn"]) for r in rows])
     mu, sd = float(dn.mean()), float(dn.std(ddof=1)) or 1.0
-    zr = _with_z(rows, "dS")
+    zr = _with_z(rows, col)
     sub = [
         {**r, "y": int(r["group"] == "idiom_caused"), "dn_z": (float(r["dn"]) - mu) / sd}
         for r in zr
@@ -354,17 +356,17 @@ def summary(out_dir: Path, dataset: str) -> None:
     rows = pair_rows(
         pd.concat([pd.read_csv(f, dtype={"id": str}) for f in files], ignore_index=True)
     )
-    click.echo(f"{dataset}: {len(_by(rows, 'model'))} models, {len(_by(rows, 'id'))} pairs")
+    click.echo(f"{dataset}: {len(by_key(rows, 'model'))} models, {len(by_key(rows, 'id'))} pairs")
     click.echo("\nA1 - the idiom receives more attention than its twin (dS > 0)")
-    _shift_test(rows, "dS", +1, "A1")
+    shift_test(rows, "dS", +1, "A1")
     click.echo("\nA2 - the rest of the text receives less attention with the idiom (dC < 0)")
-    _shift_test(rows, "dC", -1, "A2")
+    shift_test(rows, "dC", -1, "A2")
     click.echo("\nA3 - dS higher in idiom-caused errors than in pairs right in both")
-    main_r = _link_test(rows, "dS", "idiom_caused")
-    lit_r = _link_test(rows, "dS", "literal_caused")
+    main_r = link_test(rows, "dS", "idiom_caused")
+    lit_r = link_test(rows, "dS", "literal_caused")
     for label, r in (
-        ("per token", _link_test(rows, "dS_tok", "idiom_caused")),
-        ("control span K", _link_test(rows, "dK", "idiom_caused")),
+        ("per token", link_test(rows, "dS_tok", "idiom_caused")),
+        ("control span K", link_test(rows, "dK", "idiom_caused")),
         ("control: literal-caused errors", lit_r),
     ):
         click.echo(
@@ -384,7 +386,7 @@ def summary(out_dir: Path, dataset: str) -> None:
     click.echo(
         f"  MAIN (dS): lean {main_r['lean']:.0f}/{main_r['models']:.0f}, pooled one-sided p = {main_r['p']:.4f}, "
         f"leave-one-pair-out p = {main_r['loo']:.4f}, each pair once p = {main_r['pair']:.4f}; "
-        f"with the token-count covariate p = {_covariate_p(rows):.4f}"
+        f"with the token-count covariate p = {covariate_p(rows):.4f}"
     )
     click.echo(f"  RULE (design section 4) -> A3 {verdict}")
 
