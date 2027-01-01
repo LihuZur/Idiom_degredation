@@ -71,6 +71,15 @@ def test_select_reports_a_short_label_and_is_deterministic():
     assert sel.ids == again.ids
 
 
+def test_prior_uses_count_towards_the_cap():
+    pairs = [Pair(f"p{k}", "0", "short", "same", 1.0) for k in range(6)]
+    shares = {"0": {"short": 1.0}}
+    assert len(select_pairs(pairs, 6, shares, cap=5, seed=0).ids) == 5
+    sel = select_pairs(pairs, 6, shares, cap=5, seed=0, prior_uses={"same": 3})
+    assert len(sel.ids) == 2 and sel.report["prior_uses"] == 3
+    assert select_pairs(pairs, 6, shares, cap=5, seed=0, prior_uses={"same": 5}).ids == []
+
+
 def test_short_stratum_is_filled_from_the_same_label():
     pairs = [Pair(f"a{k}", "0", "short", f"i{k}", 1.0) for k in range(2)]
     pairs += [Pair(f"b{k}", "0", "long", f"j{k}", 1.0) for k in range(10)]

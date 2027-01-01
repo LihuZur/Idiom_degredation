@@ -123,3 +123,11 @@ class SiqaV3Poc3Evaluator(_McContextEvaluator):
 @register_evaluator("siqa_full")
 class SiqaFullEvaluator(_McContextEvaluator):
     dataset = "siqa_full"
+
+
+# Full study, Social IQa stage 2 (plan v3 O65, decided 2027-01-01): the 960 stage-1 pairs unchanged plus the stage-2
+# pairs from the top-up run, checked and selected the same way (luna AND blind Claude review, words kept >= 80%, at
+# most 5 uses per idiom over both stages, equal labels). Same prompt and parser as siqa_full.
+@register_evaluator("siqa_full2")
+class SiqaFull2Evaluator(_McContextEvaluator):
+    dataset = "siqa_full2"

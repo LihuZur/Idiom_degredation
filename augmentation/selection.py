@@ -61,15 +61,20 @@ def select_pairs(
     min_kept: float = 0.80,
     cap: int = 5,
     seed: int = 0,
+    prior_uses: Mapping[str, int] | None = None,
 ) -> Selection:
-    """`pool_shares[label][stratum]`: share of that stratum among the pool's items with that label."""
+    """`pool_shares[label][stratum]`: share of that stratum among the pool's items with that label.
+
+    `prior_uses`: uses per idiom already in an earlier final set (a top-up stage); they count towards `cap`.
+    """
     rng = random.Random(seed)
     order = sorted(pairs, key=lambda p: p.id)
     rng.shuffle(order)
     report: dict[str, Any] = {"checked_pairs": len(order)}
     kept = [p for p in order if p.words_kept >= min_kept]
     report["dropped_words_kept"] = len(order) - len(kept)
-    uses: Counter[str] = Counter()
+    uses: Counter[str] = Counter(prior_uses or {})
+    report["prior_uses"] = sum(uses.values())
     capped: list[Pair] = []
     for p in kept:
         if uses[p.idiom_id] < cap:

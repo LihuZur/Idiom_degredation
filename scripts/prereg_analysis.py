@@ -10,8 +10,10 @@ the reverse. "Stacked" models: each (model, pair) gives two rows, err = idiom-ca
 literal-caused (version 0); logit with model fixed effects, standard errors clustered by pair.
 
 Sections: H1 (newer models: idiom cost), H2 (older models: contrast), H3 (newer models: cost x opacity), each with
-the replication rule of pre-registration §4 applied mechanically; then the PROPOSED estimand (deviation logged
-2026-12-20, not yet decided): the idiom effect over all models, with between-model heterogeneity. H4 needs the
+the replication rule of pre-registration §4 applied mechanically; then the all-model estimate proposed 2026-12-20, with
+between-model heterogeneity; then the main results DECIDED 2027-01-01 (plan O63/O65): 1. the idiom cost over all
+models with the pair as unit (each pair once, one-sided; 95% range from resampling pairs), 2. the rewording cost (twin
+minus original, each pair once, two-sided; rewording share with its range), Holm over the two. H4 needs the
 figurative-direction run on this dataset and is not here.
 
 Covariates (defined here once; plan O55 and pre-registration §3/§5):
@@ -116,8 +118,11 @@ def covariates(dataset: str) -> None:
     click.echo(f"wrote {path} ({len(out)} pairs)")
 
 
-def _load(dataset: str, results_dirs: tuple[Path, ...]) -> pd.DataFrame:
-    """Per (model, pair): correctness of the three versions."""
+def _load(
+    dataset: str, results_dirs: tuple[Path, ...], results_dataset: str | None = None
+) -> pd.DataFrame:
+    """Per (model, pair): correctness of the three versions. `results_dataset`: the dataset name written in the
+    result JSONs when it differs from `dataset` (stage 2 alone = a subset of the pairs evaluated as siqa_full2)."""
     keep = set(_pairs(dataset)["id"])
     rows: list[tuple[str, str, int, int, float]] = []
     seen: set[str] = set()
@@ -127,7 +132,11 @@ def _load(dataset: str, results_dirs: tuple[Path, ...]) -> pd.DataFrame:
                 r = json.loads(f.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if not isinstance(r, dict) or r.get("dataset") != dataset or "per_task" not in r:
+            if (
+                not isinstance(r, dict)
+                or r.get("dataset") != (results_dataset or dataset)
+                or "per_task" not in r
+            ):
                 continue
             model = str(r["model_id"])
             if model in seen:
@@ -381,6 +390,74 @@ def _all_models(x: pd.DataFrame) -> None:
     )
 
 
+BOOT_REPS = 10_000
+BOOT_SEED = 20270101
+
+
+def _boot(w: np.ndarray, stat: Any) -> tuple[float, float]:
+    """95% range of `stat` over pairs resampled with replacement (rows of `w` = pairs)."""
+    rng = np.random.default_rng(BOOT_SEED)
+    n = len(w)
+    vals = np.array([stat(w[rng.integers(0, n, n)]) for _ in range(BOOT_REPS)])
+    vals = vals[np.isfinite(vals)]
+    lo, hi = np.percentile(vals, [2.5, 97.5])
+    return float(lo), float(hi)
+
+
+def _mean_col(j: int) -> Any:
+    def f(a: np.ndarray) -> float:
+        return float(100 * a[:, j].mean())
+
+    return f
+
+
+def _ratio(a: np.ndarray) -> float:
+    d = a[:, 2].mean()
+    return float(a[:, 1].mean() / d) if d != 0 else float("nan")
+
+
+def _decided(x: pd.DataFrame) -> None:
+    """Main results as DECIDED by the author 2027-01-01 (plan O63/O65, pre-registration §8), pair as the unit."""
+    click.echo(
+        "\nDECIDED MAIN RESULTS (author 2027-01-01, plan O63/O65): all models, pair as the unit"
+    )
+    per_pair = cast(pd.DataFrame, x.groupby("id")[["idi_err", "lit_err"]].sum())
+    net = per_pair["idi_err"] - per_pair["lit_err"]
+    up, down = int((net > 0).sum()), int((net < 0).sum())
+    p1 = float(binomtest(up, up + down, 0.5, alternative="greater").pvalue) if up + down else 1.0
+    o = x.dropna(subset=["O"])
+    o = o.assign(
+        bad=((o["O"] == 1) & (o["L"] == 0)).astype(int),
+        good=((o["O"] == 0) & (o["L"] == 1)).astype(int),
+        it=o["I"] - o["L"],
+        lo=o["L"] - o["O"],
+        io=o["I"] - o["O"],
+    )
+    rp = cast(pd.DataFrame, o.groupby("id")[["bad", "good"]].sum())
+    rnet = rp["bad"] - rp["good"]
+    rup, rdown = int((rnet > 0).sum()), int((rnet < 0).sum())
+    p2 = float(binomtest(rup, rup + rdown, 0.5).pvalue) if rup + rdown else 1.0
+    w = cast(pd.DataFrame, o.groupby("id")[["it", "lo", "io"]].mean()).to_numpy(dtype=float)
+    it_lo, it_hi = _boot(w, _mean_col(0))
+    lo_lo, lo_hi = _boot(w, _mean_col(1))
+    sh_lo, sh_hi = _boot(w, _ratio)
+    sig = holm({"1": p1, "2": p2})
+    click.echo(
+        f"  1. Idiom cost, each pair once: {up} pairs lean idiom-caused vs {down} literal-caused, one-sided p = "
+        f"{p1:.4f} | idiom minus twin {100 * w[:, 0].mean():+.2f} pts (95% range over resampled pairs "
+        f"{it_lo:+.2f} to {it_hi:+.2f}) | Holm: {_yes(sig['1'])}"
+    )
+    click.echo(
+        f"  2. Rewording cost, each pair once: {rup} pairs lean twin worse than original vs {rdown} better, "
+        f"two-sided p = {p2:.4f} | twin minus original {100 * w[:, 1].mean():+.2f} pts ({lo_lo:+.2f} to "
+        f"{lo_hi:+.2f}) | rewording share of the drop against the original {_ratio(w):.2f} ({sh_lo:.2f} to "
+        f"{sh_hi:.2f}) | Holm: {_yes(sig['2'])}"
+    )
+    click.echo(
+        f"  ({len(w)} pairs with all three versions; {BOOT_REPS} resamples, seed {BOOT_SEED})"
+    )
+
+
 @main.command()
 @click.option("--dataset", required=True)
 @click.option(
@@ -394,12 +471,20 @@ def _all_models(x: pd.DataFrame) -> None:
 @click.option(
     "--no-loo", is_flag=True, help="Skip the leave-one-pair-out refits (quick look only)."
 )
-def analyze(dataset: str, results_dirs: tuple[Path, ...], no_loo: bool) -> None:
+@click.option(
+    "--results-dataset",
+    default=None,
+    help="Dataset name inside the result JSONs if it differs (e.g. --dataset siqa_stage2 --results-dataset "
+    "siqa_full2: stage 2 alone, read from the siqa_full2 results).",
+)
+def analyze(
+    dataset: str, results_dirs: tuple[Path, ...], no_loo: bool, results_dataset: str | None
+) -> None:
     """H1-H3 as pre-registered, the §4 rules applied, then the proposed all-model estimate."""
     cov = Path("datasets_out") / dataset / "covariates.csv"
     if not cov.exists():
         raise click.ClickException(f"run `covariates --dataset {dataset}` first ({cov} missing)")
-    x = _load(dataset, results_dirs)
+    x = _load(dataset, results_dirs, results_dataset)
     if x.empty:
         raise click.ClickException(f"no result files for {dataset} under {results_dirs}")
     x = x.merge(_pairs(dataset), on="id").merge(pd.read_csv(cov, dtype={"id": str}), on="id")
@@ -413,6 +498,7 @@ def analyze(dataset: str, results_dirs: tuple[Path, ...], no_loo: bool) -> None:
         _h2(x)
     _h3(x, loo=not no_loo)
     _all_models(x)
+    _decided(x)
 
 
 if __name__ == "__main__":

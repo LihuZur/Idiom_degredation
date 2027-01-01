@@ -896,6 +896,13 @@ def combine_cmd(verdict_files: tuple[Path, ...], review_files: tuple[Path, ...],
     is_flag=True,
     help="Write the dataset even if a label is short of its quota (default: report and write nothing).",
 )
+@click.option(
+    "--prior-usage-from",
+    "prior_dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+    help="An earlier final dataset folder (e.g. datasets_out/siqa_full); its idiom uses count towards --cap.",
+)
 def select_cmd(
     runs: tuple[Path, ...],
     dataset: str,
@@ -909,9 +916,17 @@ def select_cmd(
     pools: Path,
     out_root: Path,
     allow_short: bool,
+    prior_dir: Path | None,
 ) -> None:
     """Final full-study dataset: words-kept threshold, idiom cap, equal labels, pool-like strata (plan O53)."""
     accepted = {k for k, v in _load_verdicts(verdicts).items() if not v.rejects}
+    prior: Counter[str] = Counter()
+    prior_ids: set[str] = set()
+    if prior_dir is not None:
+        with (prior_dir / "idiomatic.csv").open(encoding="utf-8", newline="") as f:
+            for r in csv.DictReader(f):
+                prior_ids.add(r["id"])
+                prior[str(json.loads(r["meta"])["idiom"]["midas_ids"]).split("|")[0]] += 1
     pool, cuts = _pool_info(pools, dataset, pool_name)
     pairs: list[Pair] = []
     rows: dict[str, dict[str, dict[str, str]]] = {
@@ -932,6 +947,8 @@ def select_cmd(
     for i, r in rows["idiomatic"].items():
         if f"{dataset}:{i}" not in accepted or i not in rows["span_literal"] or i not in pool:
             continue
+        if i in prior_ids:
+            raise click.ClickException(f"{i} is already in {prior_dir}")
         rec = json.loads(r["meta"])["idiom"]
         pairs.append(
             Pair(
@@ -943,7 +960,13 @@ def select_cmd(
             )
         )
     sel = select_pairs(
-        pairs, n, _pool_shares(pool, dataset, cuts), min_kept=min_kept, cap=cap, seed=seed
+        pairs,
+        n,
+        _pool_shares(pool, dataset, cuts),
+        min_kept=min_kept,
+        cap=cap,
+        seed=seed,
+        prior_uses=prior,
     )
     rep = sel.report
     click.echo(
@@ -972,6 +995,7 @@ def select_cmd(
         "min_kept": min_kept,
         "cap": cap,
         "seed": seed,
+        "prior_usage_from": str(prior_dir) if prior_dir else None,
         "report": rep,
         "files": {},
     }
