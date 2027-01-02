@@ -24,6 +24,7 @@ from typing import Any, cast
 import click
 import numpy as np
 import pandas as pd
+import statsmodels.api as sm
 import yaml
 
 import eval as eval_package  # pyright: ignore[reportUnusedImport]  # noqa: F401  (registers evaluators)
@@ -39,6 +40,7 @@ from scripts.attention_span import (
     Row,
     by_key,
     covariate_p,
+    holm,
     link_test,
     masses,
     pair_rows,
@@ -250,6 +252,8 @@ def lookback_rows(d: pd.DataFrame) -> list[Row]:
                 "dAUS": vi[2] - vl[2],
                 "dAUC": vi[3] - vl[3],
                 "dn": ni - nl,
+                "ni": ni,
+                "nl": nl,
                 "matched": int(
                     abs(ni - nl) <= 1
                 ),  # "closely matched" (Ghosh et al.): within one token
@@ -258,6 +262,33 @@ def lookback_rows(d: pd.DataFrame) -> list[Row]:
             }
         )
     return rows
+
+
+def length_adjusted_test(rows: list[Row], col: str, sign: int, label: str) -> None:
+    """Design amendment 4: all eligible pairs, one effect per span length (no linearity assumption).
+
+    Per model, pair-level OLS of the idiom-minus-twin difference on indicators 1[n_idiom = n] - 1[n_twin = n]
+    (shortest length as reference) with robust (HC3) errors; the intercept is the idiom effect at equal length.
+    One-sided in the predicted direction, Holm over models.
+    """
+    ps: dict[str, float] = {}
+    for m, g in sorted(by_key(rows, "model").items()):
+        ni = np.array([int(r["ni"]) for r in g])
+        nl = np.array([int(r["nl"]) for r in g])
+        lens = sorted(set(ni.tolist()) | set(nl.tolist()))[1:]
+        x = np.column_stack(
+            [np.ones(len(g))] + [(ni == n).astype(float) - (nl == n).astype(float) for n in lens]
+        )
+        y = np.array([float(r[col]) for r in g])
+        fit = sm.OLS(y, x).fit(cov_type="HC3")
+        b, p2 = float(fit.params[0]), float(fit.pvalues[0])
+        ps[m] = p2 / 2 if b * sign > 0 else 1 - p2 / 2
+        click.echo(f"  {m:26} idiom effect at equal length {b:+.5f}  one-sided p = {ps[m]:.4f}")
+    sig = holm(ps)
+    verdict = "SUPPORTED" if sum(sig.values()) > len(sig) / 2 else "NOT SUPPORTED"
+    click.echo(
+        f"  Holm: significant in {sum(sig.values())} of {len(sig)} models  ->  {label} {verdict}"
+    )
 
 
 def _report_link(rows: list[Row], col: str, label: str) -> None:
@@ -295,29 +326,37 @@ def summary(out_dir: Path, dataset: str) -> None:
         raise click.ClickException(f"no finished lookback files for {dataset} in {out_dir}")
     d = pd.concat([pd.read_csv(f, dtype={"id": str}) for f in files], ignore_index=True)
     rows = lookback_rows(d)
-    matched = [r for r in rows if r["matched"] == 1]
+    exact = [r for r in rows if r["exact"] == 1]
+    within_one = [r for r in rows if r["matched"] == 1]
+    n_models = max(1, len(by_key(rows, "model")))
     click.echo(
-        f"{dataset}: {len(by_key(rows, 'model'))} models; eligible pairs per model about "
-        f"{len(rows) // max(1, len(by_key(rows, 'model')))}, of which closely length-matched "
-        f"{len(matched) // max(1, len(by_key(rows, 'model')))}"
+        f"{dataset}: {n_models} models; eligible pairs per model about {len(rows) // n_models}, of which "
+        f"exactly length-matched {len(exact) // n_models}, within one token {len(within_one) // n_models}"
     )
+    # Design amendment 4 (2027-01-02): exact length is the primary set for every part of L1 and for L2,
+    # because one extra span token raises LR mechanically (stage-1 check, plan section 11).
     click.echo(
-        "\nL1 - lookback ratio higher for the idiom than for its twin (length-matched pairs, as Ghosh et al.)"
+        "\nL1 - lookback ratio higher for the idiom than for its twin (exact length match, amendment 4)"
     )
-    shift_test(matched, "dLR", +1, "L1 (LR)")
+    shift_test(exact, "dLR", +1, "L1 (LR)")
     click.echo("  components:")
-    shift_test(matched, "dAQQ", +1, "L1 (A_QQ up)")
-    shift_test(matched, "dAQC", -1, "L1 (A_QC down)")
-    click.echo("  robustness, exact length match:")
-    shift_test([r for r in rows if r["exact"] == 1], "dLR", +1, "L1 exact match (LR)")
-    click.echo("  robustness, all eligible pairs:")
-    shift_test(rows, "dLR", +1, "L1 all pairs (LR)")
+    shift_test(exact, "dAQQ", +1, "L1 (A_QQ up)")
+    shift_test(exact, "dAQC", -1, "L1 (A_QC down)")
+    click.echo("  robustness, all eligible pairs, one effect per span length (amendment 4):")
+    length_adjusted_test(rows, "dLR", +1, "L1 length-adjusted (LR)")
+    length_adjusted_test(rows, "dAQQ", +1, "L1 length-adjusted (A_QQ up)")
+    length_adjusted_test(rows, "dAQC", -1, "L1 length-adjusted (A_QC down)")
     click.echo(
-        "\nL2 - dLR higher in idiom-caused errors than in pairs right in both (length-matched pairs)"
+        "  shown for comparison only, NOT length-controlled (amendment 3 set, within one token):"
     )
-    _report_link(matched, "dLR", "L2")
+    shift_test(within_one, "dLR", +1, "L1 within one token (LR)")
     click.echo(
-        f"  robustness, all eligible pairs with the token-count covariate: p = {covariate_p(rows, 'dLR'):.4f}"
+        "\nL2 - dLR higher in idiom-caused errors than in pairs right in both (exact length match, amendment 4)"
+    )
+    _report_link(exact, "dLR", "L2")
+    click.echo(
+        "  shown for comparison only (a linear length term does not remove the length effect, amendment 4): "
+        f"all eligible pairs with the token-count covariate p = {covariate_p(rows, 'dLR'):.4f}"
     )
     click.echo(
         "\nL3 (exploratory) - tokens after the text: attention to the span up, to the rest of the text down"
